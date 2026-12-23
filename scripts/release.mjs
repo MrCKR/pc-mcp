@@ -64,12 +64,12 @@ console.log(`Generated icon: ${icoPath}`)
 await rm(DIST, { recursive: true, force: true })
 await mkdir(DIST, { recursive: true })
 
-// 4. Build Windows NSIS Setup + Portable single-file EXE via electron-builder
+// 4. Build single-file Windows portable EXE via electron-builder
 const builderCli = join(ROOT, 'node_modules', 'electron-builder', 'cli.js')
 if (!existsSync(builderCli)) {
   throw new Error('electron-builder is not installed. Run "pnpm install" first.')
 }
-run(process.execPath, [builderCli, '--win', 'nsis', 'portable', '--x64', '--publish', 'never'])
+run(process.execPath, [builderCli, '--win', 'portable', '--x64', '--publish', 'never'])
 
 // 5. Build zero-dependency Headless Linux / macOS tarball (with pure LF line endings for POSIX shebangs!)
 const stageBase = join(DIST, '.headless-stage')
@@ -93,12 +93,12 @@ const remoteInstallerDest = join(DIST, 'install-remote.sh')
 await copyNormalizedLf(join(ROOT, 'install-remote.sh'), remoteInstallerDest)
 
 // 6. Collect release artifacts & write SHA256SUMS.txt
+const winExeName = `PC-MCP-${version}-x64.exe`
 const distEntries = await readdir(DIST)
 const releaseFiles = []
 for (const name of distEntries.sort()) {
   if (
-    (name.startsWith('PC-MCP-Setup-') && name.endsWith('.exe'))
-    || (name.startsWith('PC-MCP-Portable-') && name.endsWith('.exe'))
+    name === winExeName
     || name === headlessTarName
     || name === 'install-remote.sh'
   ) {
@@ -140,9 +140,8 @@ if (publishFlag) {
     const notes = [
       `## PC-MCP ${tag}`,
       '',
-      '### Windows 桌面托盘版（右下角小窗口应用）',
-      `- **安装版（推荐）**：\`PC-MCP-Setup-${version}-x64.exe\`（固定安装路径，支持开机自启与一键写入本机 Claude / Cursor / Windsurf / Claude Code / Codex）`,
-      `- **便携单文件版**：\`PC-MCP-Portable-${version}-x64.exe\`（免安装双击即用）`,
+      '### Windows 桌面托盘版（单文件免安装）',
+      `- \`PC-MCP-${version}-x64.exe\`：单文件双击即用，驻留右下角托盘；配置、授权凭证与本机 \`stdio\` 运行时自动持久化在 \`%APPDATA%\\pc-mcp\\\`，任意移动 \`.exe\` 不丢配置、不断连。`,
       '',
       '### 无图形 Linux 服务器 / VPS / NAS 一键安装（零 Electron 依赖）',
       '```bash',

@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import test from 'node:test'
 import { buildSystemdUnit } from '../src/core/linux-service.js'
+import { resolveStdioCommandSpec } from '../src/core/local-clients.js'
 import { resolvePublicOrigin } from '../src/core/oauth.js'
 import { createPcMcpRuntime } from '../src/core/runtime.js'
 import { sanitizeToolInputSchema } from '../src/core/schema.js'
@@ -389,4 +390,60 @@ test('cli.js stdio mode speaks pure JSON-RPC over stdin/stdout for local AI clie
   child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }) + '\n')
   const listed = await nextLine()
   assert.ok(listed.result.tools.length >= 14)
+})
+
+test('single-file portable stdio runtime persists in dataDir/runtime (Node + bare-Windows PowerShell fallback)', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'pc-mcp-portable-rt-'))
+  const runtime = createPcMcpRuntime({ dataDir: dir })
+  t.after(async () => {
+    await runtime.dispose()
+    await rm(dir, { recursive: true, force: true }).catch(() => {})
+  })
+
+  await runtime.handleAction({
+    action: 'save_settings',
+    settings: { port: 19491, instanceName: 'Portable-PC' },
+  })
+
+  const nodeSpec = resolveStdioCommandSpec({ dataDir: dir, allowSystemNode: true })
+  assert.equal(nodeSpec.mode, 'node-persistent')
+  assert.equal(nodeSpec.args[0], join(dir, 'runtime', 'src', 'cli.js'))
+
+  if (process.platform === 'win32') {
+    const psSpec = resolveStdioCommandSpec({ dataDir: dir, allowSystemNode: false })
+    assert.equal(psSpec.mode, 'powershell-http-proxy')
+    assert.equal(psSpec.command, 'powershell.exe')
+
+    const proxyChild = spawn(psSpec.command, psSpec.args, {
+      env: { ...process.env, ...psSpec.env },
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+    const rl = createInterface({ input: proxyChild.stdout, crlfDelay: Infinity })
+    t.after(async () => {
+      try { rl.close() } catch {}
+      if (proxyChild.exitCode === null) {
+        const exited = new Promise(r => proxyChild.once('exit', r))
+        try { proxyChild.stdin.end() } catch {}
+        try { proxyChild.kill() } catch {}
+        await exited
+      }
+    })
+    const nextLine = () => new Promise((res, rej) => {
+      const timer = setTimeout(() => rej(new Error('ps proxy stdio timeout')), 10000)
+      rl.once('line', line => {
+        clearTimeout(timer)
+        res(JSON.parse(line))
+      })
+    })
+
+    proxyChild.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } }) + '\n')
+    const init = await nextLine()
+    assert.equal(init.result.protocolVersion, '2025-06-18')
+
+    proxyChild.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n')
+    proxyChild.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }) + '\n')
+    const listed = await nextLine()
+    assert.ok(listed.result.tools.length >= 14)
+  }
 })

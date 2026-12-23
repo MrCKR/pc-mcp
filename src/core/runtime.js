@@ -2,7 +2,13 @@ import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { createExternalMcpHub } from './external-mcp.js'
 import { createJobManager } from './jobs.js'
-import { buildGenericMcpJsonSnippet, injectLocalClient, inspectLocalClients, removeLocalClient } from './local-clients.js'
+import {
+  buildGenericMcpJsonSnippet,
+  injectLocalClient,
+  inspectLocalClients,
+  removeLocalClient,
+  syncPersistentStdioRuntime,
+} from './local-clients.js'
 import { listenPcMcpServer } from './server.js'
 import { defaultDataDir, openPcMcpStore } from './store.js'
 import { CORE_TOOL_DEFINITIONS, listAllTools } from './tools.js'
@@ -140,7 +146,7 @@ export function createPcMcpRuntime({
       tokens: store.listActiveTokens(),
       auditLog: store.getAuditLog().slice(0, 20),
       localClients,
-      genericJsonSnippet: buildGenericMcpJsonSnippet(),
+      genericJsonSnippet: buildGenericMcpJsonSnippet({ dataDir }),
       toolCount: tools.length,
       toolNames: tools.map(t => t.name),
     }
@@ -229,7 +235,7 @@ export function createPcMcpRuntime({
     }
 
     if (action === 'inject_client') {
-      await injectLocalClient(String(payload.clientId || ''))
+      await injectLocalClient(String(payload.clientId || ''), { dataDir })
       notify()
       return getSnapshot()
     }
@@ -244,6 +250,7 @@ export function createPcMcpRuntime({
   }
 
   async function start() {
+    try { syncPersistentStdioRuntime(dataDir) } catch {}
     if (autoStartController) {
       const actualAuto = await autoStartController.getAutoStart().catch(() => null)
       if (typeof actualAuto === 'boolean' && actualAuto !== store.getSettings().autoStart) {

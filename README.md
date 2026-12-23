@@ -7,12 +7,14 @@
 ## 一键打包与发布
 
 ```powershell
-# 一键运行测试并打包 Windows 安装版 (.exe) + 便携单文件版 (.exe) + Linux 无依赖发行包 (.tar.gz) 到 dist/
+# 一键运行测试并打包 Windows 单文件版 (PC-MCP-<version>-x64.exe) + Linux 无依赖发行包 (.tar.gz) 到 dist/
 pnpm run build
 
 # 一键打包并自动打 Tag、推送到 GitHub Releases（需已登录 gh CLI）
 pnpm run release
 ```
+
+> 配置、授权凭证与本机 `stdio` 运行时自动持久化在 `%APPDATA%\pc-mcp\`（Linux 为 `~/.pc-mcp/`），单文件 `.exe` 随意移动或覆盖升级均不会丢失配置。
 
 ## 快速启动（开发态）
 
