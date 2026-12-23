@@ -1,0 +1,77 @@
+{
+  "name": "pc-mcp",
+  "version": "0.1.0",
+  "description": "Unrestricted, zero-friction PC control MCP server & Windows system-tray flyout app (with headless Linux daemon) for Gemini, Claude, ChatGPT, Cursor, and local AI clients.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MrCKR/pc-mcp.git"
+  },
+  "type": "module",
+  "main": "src/app/main.js",
+  "bin": {
+    "pc-mcp": "./src/cli.js"
+  },
+  "files": [
+    "src/cli.js",
+    "src/core/**/*",
+    "src/app/ui/**/*",
+    "install-linux.sh",
+    "README.md"
+  ],
+  "scripts": {
+    "start": "node src/launch.js",
+    "serve": "node src/cli.js serve",
+    "stdio": "node src/cli.js stdio",
+    "test": "node --test test/*.test.mjs",
+    "build": "node scripts/release.mjs",
+    "release": "node scripts/release.mjs --publish"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "devDependencies": {
+    "electron": "^35.2.1",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "com.alps.pcmcp",
+    "productName": "PC-MCP",
+    "asar": true,
+    "asarUnpack": [
+      "src/**/*"
+    ],
+    "files": [
+      "src/**/*",
+      "package.json"
+    ],
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "runAfterFinish": true,
+      "artifactName": "${productName}-Setup-${version}-${arch}.${ext}"
+    },
+    "portable": {
+      "artifactName": "${productName}-Portable-${version}-${arch}.${ext}"
+    }
+  }
+}

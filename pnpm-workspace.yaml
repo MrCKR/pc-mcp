@@ -1,0 +1,6 @@
+onlyBuiltDependencies:
+  - electron
+  - app-builder-bin
+  - 7zip-bin
+ignoredBuiltDependencies:
+  - electron-winstaller
