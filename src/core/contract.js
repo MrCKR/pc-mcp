@@ -1,6 +1,6 @@
 import { hostname } from 'node:os'
 
-export const APP_VERSION = '0.1.0'
+export const APP_VERSION = '0.1.1'
 export const DEFAULT_PORT = 17880
 export const DEFAULT_ENDPOINT_PATH = '/mcp'
 export const DEFAULT_INSTANCE_NAME = hostname() || '我的电脑'
@@ -22,10 +22,12 @@ export const DEFAULT_SETTINGS = Object.freeze({
   port: DEFAULT_PORT,
   bindHost: '127.0.0.1',
   publicUrl: '',
+  customPublicUrl: '',
   accessKey: '',
   allowQueryKey: true,
   tunnelMode: 'none',
   tunnelName: '',
+  tunnelToken: '',
   tunnelBin: 'cloudflared',
   ngrokAuthToken: '',
   ngrokDomain: '',
@@ -116,6 +118,16 @@ export function normalizeNgrokAuthToken(value) {
   if (!trimmed) return ''
   if (trimmed.length > 256 || /\s|\0/.test(trimmed)) {
     throw new Error('ngrok Authtoken 格式无效。')
+  }
+  return trimmed
+}
+
+export function normalizeTunnelToken(value) {
+  if (typeof value !== 'string') return ''
+  const trimmed = value.trim()
+  if (!trimmed) return ''
+  if (trimmed.length > 2048 || /\s|\0/.test(trimmed)) {
+    throw new Error('Cloudflare Tunnel Token 格式无效。')
   }
   return trimmed
 }

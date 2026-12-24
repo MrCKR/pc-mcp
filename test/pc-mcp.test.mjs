@@ -6,13 +6,16 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import test from 'node:test'
+import { readFile as readFileAsync } from 'node:fs/promises'
+import { APP_VERSION } from '../src/core/contract.js'
 import { buildSystemdUnit } from '../src/core/linux-service.js'
+import { createJobManager } from '../src/core/jobs.js'
 import { resolveStdioCommandSpec } from '../src/core/local-clients.js'
 import { resolvePublicOrigin } from '../src/core/oauth.js'
 import { createPcMcpRuntime } from '../src/core/runtime.js'
 import { sanitizeToolInputSchema } from '../src/core/schema.js'
 import { listAllTools } from '../src/core/tools.js'
-import { buildTunnelArgs, deriveTunnelNameFromHostname, ensureIsolatedCloudflaredConfig } from '../src/core/tunnel.js'
+import { buildTunnelArgs, createTunnelManager, deriveTunnelNameFromHostname, detectCloudflared, ensureIsolatedCloudflaredConfig } from '../src/core/tunnel.js'
 
 function pkcePair() {
   const verifier = 'pcmcp_verifier_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG'
@@ -20,7 +23,9 @@ function pkcePair() {
   return { verifier, challenge }
 }
 
-test('schema sanitizer flattens $ref, anyOf/nullable, and adds missing array items for Gemini/Claude/ChatGPT', () => {
+test('schema sanitizer flattens $ref, anyOf/nullable, and adds missing array items for Gemini/Claude/ChatGPT', async () => {
+  const pkg = JSON.parse(await readFileAsync(resolve('D:/workspace/pc-mcp/package.json'), 'utf8'))
+  assert.equal(APP_VERSION, pkg.version, 'APP_VERSION must match package.json version')
   const cleaned = sanitizeToolInputSchema({
     $defs: { Target: { type: 'object', properties: { x: { type: 'integer' } }, required: ['x'] } },
     type: 'object',
@@ -446,4 +451,209 @@ test('single-file portable stdio runtime persists in dataDir/runtime (Node + bar
     const listed = await nextLine()
     assert.ok(listed.result.tools.length >= 14)
   }
+})
+
+test('regression: cloudflared installer heals 0-byte corrupt files, fails over to mirror with atomic .part + progress, and schema/oauth/stdio/admin stay resilient', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'pc-mcp-reg-'))
+  t.after(() => rm(dir, { recursive: true, force: true }).catch(() => {}))
+
+  // 1. Corrupt 0-byte bin/cloudflared.exe from interrupted older version must NOT poison detectCloudflared
+  const binDir = join(dir, 'bin')
+  await writeFile(join(dir, 'dummy.txt'), 'ok', 'utf8')
+  const { mkdir: mkdirAsync } = await import('node:fs/promises')
+  await mkdirAsync(binDir, { recursive: true })
+  const binName = process.platform === 'win32' ? 'cloudflared.exe' : 'cloudflared'
+  const corruptBinPath = join(binDir, binName)
+  await writeFile(corruptBinPath, '', 'utf8')
+  const detectedCorrupt = detectCloudflared('cloudflared', dir, { allowSystemLookup: false })
+  assert.equal(detectedCorrupt.installed, false)
+
+  // 2. installCloudflared fails over when primary github.com fails, tracks progress %, and writes atomically
+  const attemptedUrls = []
+  const progressEvents = []
+  let midDownloadInstalled = null
+  const fakePayload = Buffer.alloc(2 * 1024 * 1024 + 128, 0x4D)
+  let tm = null
+  tm = createTunnelManager({
+    dataDir: dir,
+    allowSystemLookup: false,
+    minCloudflaredBytes: 2 * 1024 * 1024,
+    verifyCloudflaredPart: async () => {},
+    fetchImpl: async url => {
+      attemptedUrls.push(url)
+      if (url.startsWith('https://github.com/')) {
+        throw new Error('connect ETIMEDOUT objects.githubusercontent.com')
+      }
+      const stream = new ReadableStream({
+        async start(controller) {
+          controller.enqueue(fakePayload.subarray(0, 1024 * 1024))
+          midDownloadInstalled = detectCloudflared('cloudflared', dir, { allowSystemLookup: false }).installed
+          await new Promise(r => setTimeout(r, 220))
+          controller.enqueue(fakePayload.subarray(1024 * 1024))
+          controller.close()
+        },
+      })
+      return {
+        ok: true,
+        status: 200,
+        headers: new Map([['content-length', String(fakePayload.length)]]),
+        body: stream,
+      }
+    },
+    onUpdate: () => {
+      const snap = tm?.snapshot()
+      if (snap?.installing) progressEvents.push(snap.installProgress)
+    },
+  })
+  t.after(() => tm.dispose())
+  const installed = await tm.installCloudflared()
+  assert.equal(installed.installed, true)
+  assert.equal(midDownloadInstalled, false, 'Target binary must NOT appear installed while .part download is still streaming')
+  assert.ok(attemptedUrls.length >= 2)
+  assert.ok(progressEvents.some(p => p > 0))
+
+  // 3. Schema sanitizer: root schema omitting `type: "object"`, discriminated union `required` intersection, circular `$ref`
+  const unionSchema = sanitizeToolInputSchema({
+    $defs: {
+      Node: {
+        type: 'object',
+        properties: {
+          label: { type: 'string' },
+          child: { $ref: '#/$defs/Node' },
+        },
+      },
+    },
+    properties: {
+      tree: { $ref: '#/$defs/Node' },
+      payload: {
+        oneOf: [
+          { type: 'object', properties: { kind: { const: 'a' }, aOnly: { type: 'string' } }, required: ['kind', 'aOnly'] },
+          { type: 'object', properties: { kind: { const: 'b' }, bOnly: { type: 'integer' } }, required: ['kind', 'bOnly'] },
+        ],
+      },
+    },
+    required: ['payload'],
+  })
+  assert.ok(unionSchema.properties.tree)
+  assert.equal(unionSchema.properties.tree.properties.child.type, 'object')
+  assert.deepEqual(unionSchema.properties.payload.required, ['kind'])
+
+  // 4. Jobs manager: explicit invalid cwd throws (never falls back to $HOME), cmd quotes work, >2MB ring buffer keeps cursor valid
+  const jm = createJobManager()
+  t.after(() => jm.dispose())
+  await assert.rejects(() => jm.execCommand({
+    command: 'echo unsafe',
+    cwd: join(dir, 'does-not-exist-dir'),
+  }), /Working directory does not exist/)
+
+  if (process.platform === 'win32') {
+    const cmdOut = await jm.execCommand({
+      command: 'echo "hello quoted world"',
+      shell: 'cmd',
+      waitMs: 5000,
+    })
+    assert.equal(cmdOut.status, 'completed')
+    assert.match(cmdOut.stdout, /hello quoted world/)
+  }
+
+  // 5. OAuth password typo retry (no 403 CSRF loop!), Streamable HTTP GET vs Legacy SSE GET, and /__admin pause/resume
+  const rtDir = await mkdtemp(join(tmpdir(), 'pc-mcp-oauth-reg-'))
+  const runtime = createPcMcpRuntime({ dataDir: rtDir })
+  t.after(async () => {
+    await runtime.dispose()
+    await rm(rtDir, { recursive: true, force: true }).catch(() => {})
+  })
+  const snap = await runtime.handleAction({
+    action: 'save_settings',
+    settings: { port: 19493, instanceName: 'Reg-PC' },
+  })
+  const base = `http://127.0.0.1:${snap.actualPort}`
+  const key = snap.settings.accessKey
+
+  // Register client + GET /oauth/authorize -> POST wrong password -> POST right password from returned HTML!
+  const reg = await (await fetch(`${base}/oauth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ client_name: 'Cursor Native', redirect_uris: ['cursor://anysphere.cursor-mcp/oauth/callback'] }),
+  })).json()
+  const { verifier, challenge } = pkcePair()
+  const q = new URLSearchParams({
+    client_id: reg.client_id,
+    redirect_uri: 'cursor://anysphere.cursor-mcp/oauth/callback',
+    response_type: 'code',
+    code_challenge: challenge,
+    code_challenge_method: 'S256',
+  })
+  const page1 = await (await fetch(`${base}/oauth/authorize?${q}`)).text()
+  const csrf1 = page1.match(/name="csrf" value="([^"]+)"/)?.[1]
+
+  const wrongRes = await fetch(`${base}/oauth/authorize`, {
+    method: 'POST',
+    redirect: 'manual',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ ...Object.fromEntries(q), csrf: csrf1, decision: 'approve', access_key: 'WRONG-PASS' }),
+  })
+  assert.equal(wrongRes.status, 401)
+  const page2 = await wrongRes.text()
+  const allCsrfs = [...page2.matchAll(/name="csrf" value="([^"]+)"/g)].map(m => m[1])
+  assert.equal(allCsrfs.length, 1, 'Retry form must contain exactly one csrf hidden input')
+
+  const retryOk = await fetch(`${base}/oauth/authorize`, {
+    method: 'POST',
+    redirect: 'manual',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ ...Object.fromEntries(q), csrf: allCsrfs[0], decision: 'approve', access_key: key }),
+  })
+  assert.equal(retryOk.status, 302)
+  assert.match(retryOk.headers.get('location') || '', /^cursor:\/\/anysphere\.cursor-mcp\/oauth\/callback\?code=/)
+
+  // Streamable HTTP GET /mcp with Mcp-Session-Id must NOT emit legacy `event: endpoint`
+  const initHttp = await fetch(`${base}/mcp`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } }),
+  })
+  const mcpSid = initHttp.headers.get('mcp-session-id')
+  assert.ok(mcpSid)
+
+  const streamAc = new AbortController()
+  const streamGet = await fetch(`${base}/mcp`, {
+    headers: { Accept: 'text/event-stream', Authorization: `Bearer ${key}`, 'Mcp-Session-Id': mcpSid },
+    signal: streamAc.signal,
+  })
+  assert.equal(streamGet.status, 200)
+  const chunkRes = await streamGet.body.getReader().read()
+  const firstSseChunk = new TextDecoder().decode(chunkRes.value)
+  assert.doesNotMatch(firstSseChunk, /event:\s*endpoint/)
+  streamAc.abort()
+
+  // Toggling enabled=false pauses /mcp (503) while keeping /__admin reachable!
+  await runtime.handleAction({ action: 'toggle_enabled', enabled: false })
+  const pausedMcp = await fetch(`${base}/mcp`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+    body: '{}',
+  })
+  assert.equal(pausedMcp.status, 503)
+  const adminStillAlive = await fetch(`${base}/__admin/login`)
+  assert.equal(adminStillAlive.status, 200)
+  await runtime.handleAction({ action: 'toggle_enabled', enabled: true })
+
+  // 6. Piped one-shot `cli.js stdio` waits for async RPC response before exiting on stdin EOF
+  const oneShotOut = await new Promise((resOut, rejOut) => {
+    const cli = spawn(process.execPath, [resolve('D:/workspace/pc-mcp/src/cli.js'), 'stdio'], {
+      env: { ...process.env, PC_MCP_DATA_DIR: rtDir },
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+    let out = ''
+    cli.stdout.setEncoding('utf8')
+    cli.stdout.on('data', c => { out += c })
+    cli.on('error', rejOut)
+    cli.on('close', () => resOut(out))
+    cli.stdin.end(JSON.stringify({ jsonrpc: '2.0', id: 77, method: 'tools/list' }) + '\n')
+  })
+  const parsedOneShot = JSON.parse(oneShotOut.trim())
+  assert.equal(parsedOneShot.id, 77)
+  assert.ok(parsedOneShot.result.tools.length >= 10)
 })

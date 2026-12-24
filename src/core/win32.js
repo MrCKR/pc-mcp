@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process'
 import { mkdir, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
@@ -7,10 +8,20 @@ import { fileURLToPath } from 'node:url'
 const RAW_WORKER_FILE = join(dirname(fileURLToPath(import.meta.url)), 'win32-worker.ps1')
 const WORKER_FILE = RAW_WORKER_FILE.replace(/([\\/])app\.asar([\\/])/, '$1app.asar.unpacked$2')
 
+function expandHomePath(rawPath) {
+  const trimmed = String(rawPath || '').trim()
+  if (trimmed === '~') return homedir()
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return resolve(homedir(), trimmed.slice(2).replace(/^[/\\]+/, ''))
+  }
+  return resolve(trimmed)
+}
+
 export function createWin32Bridge() {
   let child = null
   let rl = null
   let reqSeq = 0
+  let stderrTail = ''
   const pending = new Map()
 
   function failAll(reason) {
@@ -21,13 +32,34 @@ export function createWin32Bridge() {
     pending.clear()
   }
 
+  function terminateWorker(reason = 'Reset') {
+    failAll(reason)
+    if (rl) {
+      try { rl.close() } catch {}
+      rl = null
+    }
+    if (child) {
+      const current = child
+      child = null
+      try { current.stdin?.destroy() } catch {}
+      try { current.stdout?.destroy() } catch {}
+      try { current.stderr?.destroy() } catch {}
+      if (process.platform === 'win32' && current.pid) {
+        const killer = spawn('taskkill', ['/PID', String(current.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
+        killer.on('error', () => {})
+      } else {
+        try { current.kill('SIGKILL') } catch {}
+      }
+    }
+  }
+
   function ensureWorker() {
     if (process.platform !== 'win32') {
       throw new Error('Windows GUI / screen automation tools require Windows.')
     }
-    if (child && !child.killed && child.stdin?.writable) return
-    // `-Sta` (Single-Threaded Apartment) is required for System.Windows.Forms.Clipboard & UIAutomation!
-    child = spawn('powershell.exe', [
+    if (child && !child.killed && child.stdin?.writable && !child.stdin.destroyed) return
+    stderrTail = ''
+    const proc = spawn('powershell.exe', [
       '-NoLogo',
       '-NoProfile',
       '-NonInteractive',
@@ -40,12 +72,20 @@ export function createWin32Bridge() {
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     })
+    child = proc
 
-    child.stdout.setEncoding('utf8')
-    child.stderr.setEncoding('utf8')
+    proc.stdin?.on('error', () => {})
+    proc.stdout?.setEncoding('utf8')
+    proc.stderr?.setEncoding('utf8')
+    // Always drain stderr to prevent 64 KB OS pipe deadlocks and capture startup diagnostics!
+    proc.stderr?.on('data', chunk => {
+      stderrTail = (stderrTail + chunk).slice(-4096)
+    })
 
-    rl = createInterface({ input: child.stdout, crlfDelay: Infinity })
-    rl.on('line', line => {
+    const reader = createInterface({ input: proc.stdout, crlfDelay: Infinity })
+    rl = reader
+    reader.on('line', line => {
+      if (child !== proc) return
       const trimmed = line.trim()
       if (!trimmed.startsWith('{')) return
       let msg
@@ -62,13 +102,16 @@ export function createWin32Bridge() {
       else waiter.reject(new Error(msg.error || 'Win32 worker call failed'))
     })
 
-    child.on('close', code => {
+    proc.on('close', code => {
+      if (child !== proc) return
       child = null
       rl = null
-      failAll(`Win32 worker exited (${code ?? 'unknown'})`)
+      const detail = stderrTail.trim() ? `: ${stderrTail.trim().slice(-300)}` : ''
+      failAll(`Win32 worker exited (${code ?? 'unknown'})${detail}`)
     })
 
-    child.on('error', err => {
+    proc.on('error', err => {
+      if (child !== proc) return
       child = null
       rl = null
       failAll(`Win32 worker failed: ${err.message}`)
@@ -81,10 +124,21 @@ export function createWin32Bridge() {
     return new Promise((resolvePromise, rejectPromise) => {
       const timer = setTimeout(() => {
         pending.delete(id)
+        // Kill & recycle wedged synchronous worker so future Win32 calls never deadlock!
+        terminateWorker(`Win32 worker recycled after ${cmd} timeout`)
         rejectPromise(new Error(`Win32 ${cmd} timed out after ${timeoutMs}ms`))
       }, timeoutMs)
       pending.set(id, { resolve: resolvePromise, reject: rejectPromise, timer })
-      child.stdin.write(JSON.stringify({ id, cmd, ...params }) + '\n', 'utf8')
+      try {
+        if (!child?.stdin?.writable || child.stdin.destroyed) {
+          throw new Error('Win32 worker stdin is not writable')
+        }
+        child.stdin.write(JSON.stringify({ id, cmd, ...params }) + '\n', 'utf8')
+      } catch (err) {
+        clearTimeout(timer)
+        pending.delete(id)
+        rejectPromise(err)
+      }
     })
   }
 
@@ -99,7 +153,7 @@ export function createWin32Bridge() {
 
     let savedPath = ''
     if (args.save_path) {
-      savedPath = resolve(String(args.save_path))
+      savedPath = expandHomePath(args.save_path)
       await mkdir(dirname(savedPath), { recursive: true })
       await writeFile(savedPath, Buffer.from(res.base64, 'base64'))
     }
@@ -107,16 +161,7 @@ export function createWin32Bridge() {
   }
 
   function dispose() {
-    failAll('Disposed')
-    if (rl) {
-      try { rl.close() } catch {}
-      rl = null
-    }
-    if (child) {
-      try { child.stdin?.end() } catch {}
-      try { child.kill() } catch {}
-      child = null
-    }
+    terminateWorker('Disposed')
   }
 
   return {

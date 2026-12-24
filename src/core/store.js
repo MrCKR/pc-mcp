@@ -1,6 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
-import { mkdirSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { mkdir, rename, unlink, writeFile } from 'node:fs/promises'
+import { isIP } from 'node:net'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
@@ -19,13 +20,18 @@ import {
   normalizeNgrokDomain,
   normalizePublicUrl,
   normalizeTunnelMode,
+  normalizeTunnelToken,
   validatePort,
 } from './contract.js'
 
 const KEY_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'
 const MAX_CLIENTS = 128
 const MAX_TOKENS = 128
+const MAX_CSRF_TOKENS = 256
 const MAX_AUTH_ATTEMPTS = 12
+const MAX_LOOPBACK_ATTEMPTS = 60
+const MAX_RATE_BUCKETS = 512
+const REFRESH_GRACE_MS = 30_000
 
 export function defaultDataDir() {
   if (process.env.PC_MCP_DATA_DIR) return process.env.PC_MCP_DATA_DIR
@@ -44,10 +50,9 @@ export function sha256Base64Url(value) {
 }
 
 export function safeEqual(a, b) {
-  const left = Buffer.from(String(a), 'utf8')
-  const right = Buffer.from(String(b), 'utf8')
-  if (left.length !== right.length) return false
-  return timingSafeEqual(left, right)
+  const digestA = createHash('sha256').update(String(a), 'utf8').digest()
+  const digestB = createHash('sha256').update(String(b), 'utf8').digest()
+  return timingSafeEqual(digestA, digestB)
 }
 
 export function generateRandomAccessKey() {
@@ -67,6 +72,10 @@ function normalizeTunnelName(value) {
   if (typeof value !== 'string') return ''
   const trimmed = value.trim()
   if (!trimmed) return ''
+  // If user pasted a Cloudflare JWT tunnel token (`eyJ...`) into the Tunnel ID field, allow it cleanly.
+  if (trimmed.length > 64 && /^[A-Za-z0-9+/=._-]+$/.test(trimmed)) {
+    return trimmed.slice(0, 2048)
+  }
   if (!/^[a-zA-Z0-9._-]{1,128}$/.test(trimmed)) {
     throw new Error('隧道名称只能包含字母、数字、点、下划线和连字符。')
   }
@@ -82,10 +91,20 @@ function normalizeTunnelBin(value) {
   return trimmed
 }
 
+function normalizeBindHost(value) {
+  if (value === undefined || value === null || value === '') return '127.0.0.1'
+  const trimmed = String(value).trim()
+  if (trimmed === '127.0.0.1' || trimmed === '0.0.0.0' || trimmed === '::' || trimmed === '::1' || trimmed === 'localhost') {
+    return trimmed === 'localhost' ? '127.0.0.1' : trimmed
+  }
+  if (isIP(trimmed) !== 0) return trimmed
+  throw new Error(`无效的监听地址：${trimmed}（支持 127.0.0.1、0.0.0.0、:: 或有效本机 IP）`)
+}
+
 export function validateSettings(raw, current = DEFAULT_SETTINGS) {
   const merged = { ...current, ...(raw && typeof raw === 'object' ? raw : {}) }
   const accessKey = normalizeAccessKey(merged.accessKey) || current.accessKey || generateRandomAccessKey()
-  const bindHost = merged.bindHost === '0.0.0.0' ? '0.0.0.0' : '127.0.0.1'
+  const bindHost = normalizeBindHost(merged.bindHost)
   const waitMs = Number(merged.defaultShellWaitMs)
   return {
     enabled: merged.enabled !== false,
@@ -95,10 +114,12 @@ export function validateSettings(raw, current = DEFAULT_SETTINGS) {
     port: validatePort(merged.port ?? DEFAULT_SETTINGS.port),
     bindHost,
     publicUrl: normalizePublicUrl(merged.publicUrl ?? ''),
+    customPublicUrl: normalizePublicUrl(merged.customPublicUrl ?? ''),
     accessKey,
     allowQueryKey: merged.allowQueryKey !== false,
     tunnelMode: normalizeTunnelMode(merged.tunnelMode),
     tunnelName: normalizeTunnelName(merged.tunnelName ?? ''),
+    tunnelToken: normalizeTunnelToken(merged.tunnelToken ?? ''),
     tunnelBin: normalizeTunnelBin(merged.tunnelBin ?? 'cloudflared'),
     ngrokAuthToken: normalizeNgrokAuthToken(merged.ngrokAuthToken ?? ''),
     ngrokDomain: normalizeNgrokDomain(merged.ngrokDomain ?? ''),
@@ -114,19 +135,40 @@ async function atomicWriteJson(filePath, data) {
   const payload = JSON.stringify(data, null, 2) + '\n'
   try {
     await writeFile(tempPath, payload, { encoding: 'utf8', mode: 0o600 })
-    await rename(tempPath, filePath)
+    let lastErr = null
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        await rename(tempPath, filePath)
+        return
+      } catch (err) {
+        lastErr = err
+        if (err && ['EPERM', 'EACCES', 'EBUSY'].includes(err.code) && attempt < 4) {
+          await new Promise(r => setTimeout(r, 25 * (attempt + 1)))
+          continue
+        }
+        throw err
+      }
+    }
+    if (lastErr) throw lastErr
   } catch (error) {
     await unlink(tempPath).catch(() => {})
     throw error
   }
 }
 
-function readJsonOrNull(filePath) {
+function readJsonState(filePath) {
+  if (!existsSync(filePath)) return { exists: false, data: null }
   try {
-    return JSON.parse(readFileSync(filePath, 'utf8'))
+    const raw = readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '')
+    return { exists: true, data: JSON.parse(raw) }
   } catch {
-    return null
+    return { exists: true, data: null }
   }
+}
+
+function isLoopbackIp(ip) {
+  const s = String(ip || '')
+  return !s || s === '127.0.0.1' || s === '::1' || s === '::ffff:127.0.0.1' || s === 'local'
 }
 
 export function openPcMcpStore(dataDir = defaultDataDir()) {
@@ -135,27 +177,33 @@ export function openPcMcpStore(dataDir = defaultDataDir()) {
   const authPath = join(dataDir, 'oauth.json')
 
   let settings = validateSettings(DEFAULT_SETTINGS, DEFAULT_SETTINGS)
-  const loadedSettings = readJsonOrNull(settingsPath)
-  if (loadedSettings && typeof loadedSettings === 'object') {
+  const settingsState = readJsonState(settingsPath)
+  if (settingsState.data && typeof settingsState.data === 'object') {
     try {
-      settings = validateSettings(loadedSettings, settings)
+      settings = validateSettings(settingsState.data, settings)
     } catch {
-      // Keep safe defaults if disk file was corrupted.
+      // Salvage valid fields individually (especially preserving accessKey!) instead of resetting all settings.
+      for (const [k, v] of Object.entries(settingsState.data)) {
+        try {
+          settings = validateSettings({ [k]: v }, settings)
+        } catch {}
+      }
     }
   }
 
-  const loadedAuth = readJsonOrNull(authPath)
-  let clients = Array.isArray(loadedAuth?.clients)
-    ? loadedAuth.clients.filter(c => c && typeof c.clientId === 'string' && Array.isArray(c.redirectUris))
+  const authState = readJsonState(authPath)
+  let clients = Array.isArray(authState.data?.clients)
+    ? authState.data.clients.filter(c => c && typeof c.clientId === 'string' && Array.isArray(c.redirectUris))
     : []
-  let tokens = Array.isArray(loadedAuth?.tokens)
-    ? loadedAuth.tokens.filter(t => t && typeof t.accessHash === 'string' && typeof t.clientId === 'string')
+  let tokens = Array.isArray(authState.data?.tokens)
+    ? authState.data.tokens.filter(t => t && typeof t.accessHash === 'string' && typeof t.clientId === 'string')
     : []
 
   const authCodes = new Map()
   const csrfTokens = new Map()
+  const rateBuckets = new Map()
+  const rotatedRefreshCache = new Map()
   const auditLog = []
-  let failedKeyWindow = { count: 0, resetAt: 0 }
   let writeQueue = Promise.resolve()
 
   function enqueue(fn) {
@@ -166,6 +214,9 @@ export function openPcMcpStore(dataDir = defaultDataDir()) {
 
   function pruneTokens(now = Date.now()) {
     tokens = tokens.filter(t => (t.refreshExpiresAt ?? t.accessExpiresAt ?? 0) > now)
+    for (const [hash, entry] of rotatedRefreshCache) {
+      if (entry.expiresAt <= now) rotatedRefreshCache.delete(hash)
+    }
   }
 
   function persistSettings() {
@@ -177,18 +228,42 @@ export function openPcMcpStore(dataDir = defaultDataDir()) {
     return enqueue(() => atomicWriteJson(authPath, { version: 1, clients, tokens }))
   }
 
-  // Ensure initial generated accessKey is persisted on first run.
-  if (!loadedSettings?.accessKey) {
-    void persistSettings()
+  // Only auto-create settings.json when it truly did not exist on disk yet (never overwrite an existing locked/corrupted file).
+  if (!settingsState.exists || (settingsState.data && !settingsState.data.accessKey)) {
+    persistSettings().catch(() => {})
   }
 
-  function verifyFixedAccessKey(candidate, { caseInsensitive = false } = {}) {
-    const now = Date.now()
-    if (failedKeyWindow.resetAt <= now) {
-      failedKeyWindow = { count: 0, resetAt: now + 60_000 }
+  function getRateBucket(clientIp = 'local', now = Date.now()) {
+    const key = String(clientIp || 'local').slice(0, 96)
+    let bucket = rateBuckets.get(key)
+    if (!bucket || bucket.resetAt <= now) {
+      bucket = { count: 0, resetAt: now + 60_000 }
+      rateBuckets.set(key, bucket)
+      if (rateBuckets.size > MAX_RATE_BUCKETS) {
+        const oldest = rateBuckets.keys().next().value
+        rateBuckets.delete(oldest)
+      }
     }
-    if (failedKeyWindow.count >= MAX_AUTH_ATTEMPTS) {
-      return { ok: false, error: '尝试次数过多，请 1 分钟后再试。' }
+    return { key, bucket, limit: isLoopbackIp(key) ? MAX_LOOPBACK_ATTEMPTS : MAX_AUTH_ATTEMPTS }
+  }
+
+  function isRateLimited(clientIp = 'local') {
+    const { bucket, limit } = getRateBucket(clientIp)
+    return bucket.count >= limit
+  }
+
+  function recordAuthFailure(clientIp = 'local') {
+    const { bucket } = getRateBucket(clientIp)
+    bucket.count += 1
+  }
+
+  function clearAuthFailure(clientIp = 'local') {
+    rateBuckets.delete(String(clientIp || 'local').slice(0, 96))
+  }
+
+  function verifyFixedAccessKey(candidate, { caseInsensitive = false, clientIp = 'local' } = {}) {
+    if (isRateLimited(clientIp)) {
+      return { ok: false, rateLimited: true, error: '尝试次数过多，请 1 分钟后再试。' }
     }
     const expected = normalizeKeyForCompare(settings.accessKey)
     const input = normalizeKeyForCompare(candidate)
@@ -197,16 +272,15 @@ export function openPcMcpStore(dataDir = defaultDataDir()) {
       ? safeEqual(expected.toUpperCase(), input.toUpperCase())
       : safeEqual(expected, input)
     if (!matched) {
-      // Also allow omitting dashes when typing a generated PC-XXXX-XXXX code on mobile!
       const strip = s => s.replace(/-/g, '').toUpperCase()
       if (caseInsensitive && expected.startsWith('PC-') && safeEqual(strip(expected), strip(input))) {
-        failedKeyWindow.count = 0
+        clearAuthFailure(clientIp)
         return { ok: true }
       }
-      failedKeyWindow.count += 1
+      recordAuthFailure(clientIp)
       return { ok: false, error: '连接密码不正确。' }
     }
-    failedKeyWindow.count = 0
+    clearAuthFailure(clientIp)
     return { ok: true }
   }
 
@@ -214,6 +288,10 @@ export function openPcMcpStore(dataDir = defaultDataDir()) {
     const now = Date.now()
     for (const [k, exp] of csrfTokens) {
       if (exp <= now) csrfTokens.delete(k)
+    }
+    while (csrfTokens.size >= MAX_CSRF_TOKENS) {
+      const oldest = csrfTokens.keys().next().value
+      csrfTokens.delete(oldest)
     }
     const token = randomBytes(18).toString('base64url')
     csrfTokens.set(token, now + 15 * 60 * 1000)
@@ -227,6 +305,18 @@ export function openPcMcpStore(dataDir = defaultDataDir()) {
     return exp > Date.now()
   }
 
+  function trimClientsPreservingAuthorized() {
+    if (clients.length <= MAX_CLIENTS) return
+    const authorized = clients.filter(c => c.authorized)
+    const pending = clients.filter(c => !c.authorized)
+    if (authorized.length >= MAX_CLIENTS) {
+      clients = authorized.slice(-MAX_CLIENTS)
+    } else {
+      const keepPending = pending.slice(-(MAX_CLIENTS - authorized.length))
+      clients = [...authorized, ...keepPending]
+    }
+  }
+
   function registerClient({ clientName, redirectUris, tokenEndpointAuthMethod }) {
     const clientId = `pcmcp_${randomBytes(12).toString('hex')}`
     const clientSecret = tokenEndpointAuthMethod === 'none' ? '' : randomBytes(24).toString('base64url')
@@ -236,13 +326,12 @@ export function openPcMcpStore(dataDir = defaultDataDir()) {
       redirectUris,
       secretHash: clientSecret ? sha256Hex(clientSecret) : '',
       tokenEndpointAuthMethod: tokenEndpointAuthMethod || (clientSecret ? 'client_secret_post' : 'none'),
+      authorized: false,
       createdAt: Date.now(),
     }
     clients.push(record)
-    if (clients.length > MAX_CLIENTS) {
-      clients = clients.slice(-MAX_CLIENTS)
-    }
-    void persistAuth()
+    trimClientsPreservingAuthorized()
+    persistAuth().catch(() => {})
     return { record, clientSecret }
   }
 
@@ -260,11 +349,11 @@ export function openPcMcpStore(dataDir = defaultDataDir()) {
         redirectUris: [redirectUri],
         secretHash: '',
         tokenEndpointAuthMethod: 'none',
+        authorized: false,
         createdAt: Date.now(),
       }
       clients.push(auto)
-      if (clients.length > MAX_CLIENTS) clients = clients.slice(-MAX_CLIENTS)
-      void persistAuth()
+      trimClientsPreservingAuthorized()
       return auto
     }
     return null
@@ -275,11 +364,16 @@ export function openPcMcpStore(dataDir = defaultDataDir()) {
     for (const [k, v] of authCodes) {
       if (v.expiresAt <= now) authCodes.delete(k)
     }
+    const client = findClient(clientId)
+    if (client && !client.authorized) {
+      client.authorized = true
+      persistAuth().catch(() => {})
+    }
     const code = randomBytes(24).toString('base64url')
     authCodes.set(code, {
       clientId,
       redirectUri,
-      codeChallenge,
+      codeChallenge: codeChallenge || '',
       scope: scope || MCP_SCOPE,
       resource: resource || '',
       expiresAt: now + AUTH_CODE_TTL_MS,
@@ -327,10 +421,29 @@ export function openPcMcpStore(dataDir = defaultDataDir()) {
     }
   }
 
+  function findRefreshTokenClient(refreshToken) {
+    if (typeof refreshToken !== 'string' || !refreshToken) return null
+    const hash = sha256Hex(refreshToken)
+    const found = tokens.find(t => safeEqual(t.refreshHash, hash))
+    if (found) return findClient(found.clientId)
+    const graced = rotatedRefreshCache.get(hash)
+    if (graced && graced.expiresAt > Date.now()) return findClient(graced.clientId)
+    return null
+  }
+
   async function rotateRefreshToken({ refreshToken, clientId }) {
     if (typeof refreshToken !== 'string' || !refreshToken) return null
     const now = Date.now()
+    pruneTokens(now)
     const hash = sha256Hex(refreshToken)
+
+    // Idempotent 30s grace window in case a mobile/cloud client retries a dropped refresh response
+    const graced = rotatedRefreshCache.get(hash)
+    if (graced && graced.expiresAt > now) {
+      if (clientId && graced.clientId !== clientId) return null
+      return graced.tokenPair
+    }
+
     const idx = tokens.findIndex(t => safeEqual(t.refreshHash, hash))
     if (idx === -1) return null
     const current = tokens[idx]
@@ -341,16 +454,26 @@ export function openPcMcpStore(dataDir = defaultDataDir()) {
     }
     if (clientId && current.clientId !== clientId) return null
     tokens.splice(idx, 1)
-    return issueTokenPair({
+    const tokenPair = await issueTokenPair({
       clientId: current.clientId,
       clientName: current.clientName,
       scope: current.scope,
     })
+    rotatedRefreshCache.set(hash, {
+      clientId: current.clientId,
+      tokenPair,
+      expiresAt: now + REFRESH_GRACE_MS,
+    })
+    return tokenPair
   }
 
-  function verifyRequestCredential({ bearer = '', queryKey = '' } = {}) {
+  function verifyRequestCredential({ bearer = '', queryKey = '', clientIp = 'local' } = {}) {
+    if (isRateLimited(clientIp)) {
+      return null
+    }
     // 1. Direct Access Key via Authorization: Bearer <accessKey>
     if (bearer && safeEqual(bearer, settings.accessKey)) {
+      clearAuthFailure(clientIp)
       return { clientId: 'direct-key', clientName: 'Direct Access Key', scope: MCP_SCOPE }
     }
     // 2. OAuth 2.1 issued access token
@@ -360,6 +483,7 @@ export function openPcMcpStore(dataDir = defaultDataDir()) {
       const found = tokens.find(t => safeEqual(t.accessHash, hash))
       if (found && (found.accessExpiresAt ?? 0) > now) {
         found.lastUsedAt = now
+        clearAuthFailure(clientIp)
         return {
           tokenId: found.id,
           clientId: found.clientId,
@@ -370,7 +494,11 @@ export function openPcMcpStore(dataDir = defaultDataDir()) {
     }
     // 3. Optional ?key=<accessKey> query parameter for ultra-simple webhook/agent clients
     if (queryKey && settings.allowQueryKey && safeEqual(queryKey, settings.accessKey)) {
+      clearAuthFailure(clientIp)
       return { clientId: 'url-key', clientName: 'URL Key Client', scope: MCP_SCOPE }
+    }
+    if (bearer || queryKey) {
+      recordAuthFailure(clientIp)
     }
     return null
   }
@@ -385,18 +513,24 @@ export function openPcMcpStore(dataDir = defaultDataDir()) {
   async function revokeAllTokens() {
     tokens = []
     authCodes.clear()
+    rotatedRefreshCache.clear()
     await persistAuth()
   }
 
   async function regenerateAccessKey() {
     settings = { ...settings, accessKey: generateRandomAccessKey() }
+    rateBuckets.clear()
     await persistSettings()
     return settings.accessKey
   }
 
   async function updateSettings(patch) {
+    const prevKey = settings.accessKey
     const next = validateSettings(patch, settings)
     settings = next
+    if (next.accessKey !== prevKey) {
+      rateBuckets.clear()
+    }
     await persistSettings()
     return settings
   }
@@ -434,10 +568,12 @@ export function openPcMcpStore(dataDir = defaultDataDir()) {
     updateSettings,
     regenerateAccessKey,
     verifyFixedAccessKey,
+    isRateLimited,
     createCsrfToken,
     consumeCsrfToken,
     registerClient,
     findClient,
+    findRefreshTokenClient,
     ensureClientForAuthorize,
     issueAuthCode,
     consumeAuthCode,

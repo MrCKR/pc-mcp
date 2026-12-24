@@ -18,6 +18,8 @@ import { createWin32Bridge } from './win32.js'
 export function createPcMcpRuntime({
   dataDir = defaultDataDir(),
   listen = listenPcMcpServer,
+  fetchImpl = fetch,
+  isDesktopApp = false,
   onStateChange,
   autoStartController,
 } = {}) {
@@ -31,9 +33,13 @@ export function createPcMcpRuntime({
   let serverHandle = null
   let serverError = ''
   let disposed = false
+  let notifyTimer = null
+  let syncQueue = Promise.resolve()
 
   function persistLiveStatus() {
+    if (disposed) return
     void getSnapshot().then(snap => {
+      if (disposed) return
       const statusFile = join(dataDir, 'live-status.json')
       return writeFile(statusFile, JSON.stringify({
         pid: process.pid,
@@ -52,65 +58,72 @@ export function createPcMcpRuntime({
     }).catch(() => {})
   }
 
-  function notify() {
+  function flushNotify() {
+    notifyTimer = null
+    if (disposed) return
     persistLiveStatus()
     for (const fn of listeners) {
       try { fn() } catch {}
     }
   }
 
-  const tunnel = createTunnelManager({ dataDir, onUpdate: notify })
+  function notify() {
+    if (disposed || notifyTimer) return
+    notifyTimer = setTimeout(flushNotify, 40)
+    notifyTimer.unref?.()
+  }
 
-  async function syncServer({ forceTunnelRestart = false } = {}) {
-    if (disposed) return
-    const settings = store.getSettings()
-    externalHub.sync(settings.externalMcps)
+  const tunnel = createTunnelManager({ dataDir, fetchImpl, onUpdate: notify })
 
-    if (!settings.enabled) {
-      if (serverHandle) {
-        const prev = serverHandle
-        serverHandle = null
-        await prev.close().catch(() => {})
+  function syncServer({ forceTunnelRestart = false } = {}) {
+    syncQueue = syncQueue.then(async () => {
+      if (disposed) return
+      const settings = store.getSettings()
+      externalHub.sync(settings.enabled ? settings.externalMcps : [])
+
+      // Keep HTTP listener alive even when settings.enabled is false so Web /__admin never locks out headless users!
+      const needsRestart = !serverHandle
+        || serverHandle.port !== settings.port
+        || serverHandle.bindHost !== settings.bindHost
+
+      if (needsRestart) {
+        if (serverHandle) {
+          const prev = serverHandle
+          serverHandle = null
+          await prev.close().catch(() => {})
+        }
+        if (disposed) return
+        try {
+          const created = await listen({
+            store,
+            jobs,
+            win32,
+            externalHub,
+            port: settings.port,
+            bindHost: settings.bindHost,
+            getDynamicOrigin: () => tunnel.getDynamicUrl(),
+            onAdminAction: payload => handleAction(payload),
+          })
+          if (disposed) {
+            await created.close().catch(() => {})
+            return
+          }
+          serverHandle = created
+          serverError = ''
+        } catch (error) {
+          serverError = error instanceof Error ? error.message : String(error)
+        }
       }
-      serverError = ''
-      tunnel.stop()
+
+      if (serverHandle && settings.enabled) {
+        await tunnel.sync({ ...settings, port: serverHandle.port }, { forceRestart: forceTunnelRestart })
+      } else {
+        await tunnel.stop()
+      }
       notify()
-      return
-    }
+    }).catch(() => {})
 
-    const needsRestart = !serverHandle
-      || serverHandle.port !== settings.port
-      || serverHandle.bindHost !== settings.bindHost
-
-    if (needsRestart) {
-      if (serverHandle) {
-        const prev = serverHandle
-        serverHandle = null
-        await prev.close().catch(() => {})
-      }
-      try {
-        serverHandle = await listen({
-          store,
-          jobs,
-          win32,
-          externalHub,
-          port: settings.port,
-          bindHost: settings.bindHost,
-          getDynamicOrigin: () => tunnel.snapshot().dynamicUrl,
-          onAdminAction: payload => handleAction(payload),
-        })
-        serverError = ''
-      } catch (error) {
-        serverError = error instanceof Error ? error.message : String(error)
-      }
-    }
-
-    if (serverHandle) {
-      tunnel.sync({ ...settings, port: serverHandle.port }, { forceRestart: forceTunnelRestart })
-    } else {
-      tunnel.stop()
-    }
-    notify()
+    return syncQueue
   }
 
   async function getSnapshot() {
@@ -118,12 +131,17 @@ export function createPcMcpRuntime({
     const tun = tunnel.snapshot()
     const actualPort = serverHandle?.port || settings.port
     const localUrl = `http://127.0.0.1:${actualPort}${settings.endpointPath}`
+    const running = Boolean(serverHandle && settings.enabled)
 
     let publicBase = ''
-    if (['quick', 'ngrok', 'tailscale'].includes(settings.tunnelMode)) {
-      publicBase = tun.dynamicUrl || (settings.tunnelMode === 'ngrok' && settings.ngrokDomain ? `https://${settings.ngrokDomain}` : '')
-    } else {
-      publicBase = settings.publicUrl || ''
+    if (running) {
+      if (['quick', 'ngrok', 'tailscale'].includes(settings.tunnelMode)) {
+        publicBase = tun.status === 'running' ? tun.dynamicUrl : ''
+      } else if (settings.tunnelMode === 'named') {
+        publicBase = tun.status === 'running' ? (settings.publicUrl || '') : ''
+      } else if (settings.tunnelMode === 'none') {
+        publicBase = settings.customPublicUrl || settings.publicUrl || ''
+      }
     }
 
     const publicMcpUrl = publicBase ? `${publicBase}${settings.endpointPath}` : ''
@@ -135,7 +153,8 @@ export function createPcMcpRuntime({
     const tools = await listAllTools({ externalHub }).catch(() => CORE_TOOL_DEFINITIONS)
 
     return {
-      running: Boolean(serverHandle),
+      running,
+      listening: Boolean(serverHandle),
       serverError,
       actualPort,
       localUrl,
@@ -165,6 +184,25 @@ export function createPcMcpRuntime({
       if (autoStartController && next.autoStart !== prev.autoStart) {
         await autoStartController.setAutoStart(next.autoStart)
       }
+
+      // Auto-install required tunnel binary when user activates Quick / Named / Ngrok from GUI
+      const requestedMode = payload.settings?.tunnelMode
+      if (next.enabled && payload.autoInstall !== false) {
+        if ((requestedMode === 'quick' || requestedMode === 'named') && !tunnel.snapshot().binaryInstalled) {
+          await tunnel.installCloudflared()
+        } else if (requestedMode === 'ngrok' && !tunnel.snapshot().ngrokInstalled) {
+          await tunnel.installNgrok()
+        }
+      }
+
+      const portChanged = next.port !== prev.port || next.bindHost !== prev.bindHost
+      if (payload.deferRestart && portChanged) {
+        setTimeout(() => {
+          void syncServer({ forceTunnelRestart: Boolean(payload.forceTunnelRestart) })
+        }, 80)
+        return getSnapshot()
+      }
+
       await syncServer({ forceTunnelRestart: Boolean(payload.forceTunnelRestart) })
       return getSnapshot()
     }
@@ -200,10 +238,7 @@ export function createPcMcpRuntime({
     }
 
     if (action === 'tunnel_install') {
-      const installed = await tunnel.installCloudflared()
-      if (installed?.path && installed.path !== 'cloudflared') {
-        await store.updateSettings({ tunnelBin: installed.path })
-      }
+      await tunnel.installCloudflared()
       await syncServer()
       return getSnapshot()
     }
@@ -215,11 +250,20 @@ export function createPcMcpRuntime({
     }
 
     if (action === 'tunnel_login') {
-      const loginInfo = await tunnel.startCloudflareLogin()
+      if (!tunnel.snapshot().binaryInstalled) {
+        await tunnel.installCloudflared()
+      }
+      const loginInfo = await tunnel.startCloudflareLogin({
+        force: Boolean(payload.force),
+        suppressAutoBrowser: isDesktopApp,
+      })
       return { ...(await getSnapshot()), loginInfo }
     }
 
     if (action === 'tunnel_setup_named') {
+      if (!tunnel.snapshot().binaryInstalled) {
+        await tunnel.installCloudflared()
+      }
       const created = await tunnel.setupNamedTunnel({
         tunnelName: payload.tunnelName,
         hostname: payload.hostname,
@@ -227,6 +271,7 @@ export function createPcMcpRuntime({
       await store.updateSettings({
         tunnelMode: 'named',
         tunnelName: created.tunnelRef,
+        tunnelToken: created.tunnelToken || '',
         publicUrl: created.publicUrl,
         ...(payload.endpointPath ? { endpointPath: payload.endpointPath } : {}),
       })
@@ -251,10 +296,17 @@ export function createPcMcpRuntime({
 
   async function start() {
     try { syncPersistentStdioRuntime(dataDir) } catch {}
+    await tunnel.refreshEnvironmentAsync({ force: true }).catch(() => {})
     if (autoStartController) {
       const actualAuto = await autoStartController.getAutoStart().catch(() => null)
-      if (typeof actualAuto === 'boolean' && actualAuto !== store.getSettings().autoStart) {
-        await store.updateSettings({ autoStart: actualAuto })
+      if (typeof actualAuto === 'boolean') {
+        if (actualAuto !== store.getSettings().autoStart) {
+          await store.updateSettings({ autoStart: actualAuto })
+        }
+        // Self-heal auto-start registry path in case the single-file portable EXE was moved or upgraded!
+        if (actualAuto) {
+          await autoStartController.setAutoStart(true).catch(() => {})
+        }
       }
     }
     await syncServer()
@@ -262,7 +314,12 @@ export function createPcMcpRuntime({
   }
 
   async function dispose() {
+    if (disposed) return
     disposed = true
+    if (notifyTimer) {
+      clearTimeout(notifyTimer)
+      notifyTimer = null
+    }
     tunnel.dispose()
     externalHub.dispose()
     win32.dispose()

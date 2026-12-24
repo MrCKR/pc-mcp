@@ -26,10 +26,28 @@ function resolveServiceTarget() {
   }
 }
 
+function buildSystemdPath(nodePath) {
+  const segments = [
+    dirname(nodePath),
+    join(homedir(), '.local', 'bin'),
+    join(homedir(), '.pc-mcp', 'runtime'),
+    ...(process.env.PATH ? process.env.PATH.split(':') : []),
+    '/usr/local/sbin',
+    '/usr/local/bin',
+    '/usr/sbin',
+    '/usr/bin',
+    '/sbin',
+    '/bin',
+  ].filter(Boolean)
+  return [...new Set(segments)].join(':')
+}
+
 export function buildSystemdUnit({ nodePath = process.execPath, cliPath = CLI_PATH, dataDir = '' } = {}) {
+  const sysPath = buildSystemdPath(nodePath)
   const envLines = [
     'Environment="NODE_ENV=production"',
-    ...(dataDir ? [`Environment="PC_MCP_DATA_DIR=${dataDir}"`] : []),
+    `Environment="PATH=${sysPath.replaceAll('"', '\\"')}"`,
+    ...(dataDir ? [`Environment="PC_MCP_DATA_DIR=${dataDir.replaceAll('"', '\\"')}"`] : []),
   ].join('\n')
 
   const isRoot = typeof process.getuid === 'function' && process.getuid() === 0
@@ -42,7 +60,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=${homedir()}
+WorkingDirectory="${homedir().replaceAll('"', '\\"')}"
 ExecStart="${nodePath}" "${cliPath}" serve
 Restart=always
 RestartSec=3
@@ -54,7 +72,12 @@ WantedBy=${wantedBy}
 }
 
 function runSystemctl(args) {
-  const res = spawnSync('systemctl', args, { encoding: 'utf8', timeout: 15000 })
+  const env = { ...process.env }
+  if (!env.XDG_RUNTIME_DIR && typeof process.getuid === 'function' && process.getuid() !== 0) {
+    const candidate = `/run/user/${process.getuid()}`
+    if (existsSync(candidate)) env.XDG_RUNTIME_DIR = candidate
+  }
+  const res = spawnSync('systemctl', args, { env, encoding: 'utf8', timeout: 15000 })
   return {
     ok: res.status === 0,
     status: res.status,
@@ -67,7 +90,16 @@ export async function installLinuxService({ dataDir = '' } = {}) {
   if (process.platform !== 'linux') {
     throw new Error('systemd 服务安装仅适用于 Linux 系统（Windows 请在托盘面板勾选「开机自启」）。')
   }
+  if (!existsSync('/run/systemd/system')) {
+    throw new Error('当前环境未以 systemd 作为 PID 1 启动（例如 Docker 容器或未启用 systemd 的 WSL），请直接使用 pc-mcp serve 启动。')
+  }
   const target = resolveServiceTarget()
+  if (!target.isRoot) {
+    try {
+      spawnSync('loginctl', ['enable-linger', userInfo().username], { timeout: 5000 })
+    } catch {}
+  }
+
   await mkdir(dirname(target.unitPath), { recursive: true })
   const unitText = buildSystemdUnit({ dataDir })
   await writeFile(target.unitPath, unitText, 'utf8')
@@ -79,13 +111,6 @@ export async function installLinuxService({ dataDir = '' } = {}) {
   const enable = runSystemctl(target.systemctlArgs(['enable', '--now', SERVICE_NAME]))
   if (!enable.ok) {
     throw new Error(`启动 pc-mcp 服务失败：${enable.stderr || enable.stdout}`)
-  }
-
-  // Enable lingering for non-root user so service keeps running after SSH logout
-  if (!target.isRoot) {
-    try {
-      spawnSync('loginctl', ['enable-linger', userInfo().username], { timeout: 5000 })
-    } catch {}
   }
 
   return {
@@ -117,7 +142,9 @@ export function restartLinuxService() {
 }
 
 export function getLinuxServiceStatus() {
-  if (process.platform !== 'linux') return { supported: false, active: false, output: '' }
+  if (process.platform !== 'linux' || !existsSync('/run/systemd/system')) {
+    return { supported: false, active: false, output: '' }
+  }
   const target = resolveServiceTarget()
   const active = runSystemctl(target.systemctlArgs(['is-active', SERVICE_NAME]))
   const detail = runSystemctl(target.systemctlArgs(['status', SERVICE_NAME, '--no-pager', '-n', '15']))

@@ -18,7 +18,7 @@ fi
 
 chmod +x "$CLI_JS"
 
-# Link `pc-mcp` into PATH
+# Link `pc-mcp` into PATH and persist in user shell profiles even if subshell already exported ~/.local/bin
 if [ "$(id -u)" -eq 0 ]; then
   ln -sf "$CLI_JS" /usr/local/bin/pc-mcp
   BIN_TARGET="/usr/local/bin/pc-mcp"
@@ -26,23 +26,30 @@ else
   mkdir -p "$HOME/.local/bin"
   ln -sf "$CLI_JS" "$HOME/.local/bin/pc-mcp"
   BIN_TARGET="$HOME/.local/bin/pc-mcp"
-  case ":$PATH:" in
-    *":$HOME/.local/bin:"*) ;;
-    *) echo 'export PATH="$HOME/.local/bin:$PATH"' >> "$HOME/.bashrc" ;;
-  esac
+  for rc in "$HOME/.bashrc" "$HOME/.profile" "$HOME/.zshrc"; do
+    if [ -f "$rc" ] || [ "$rc" = "$HOME/.bashrc" ]; then
+      if ! grep -q '\.local/bin' "$rc" 2>/dev/null; then
+        echo 'export PATH="$HOME/.local/bin:$PATH"' >> "$rc"
+      fi
+    fi
+  done
+  export PATH="$HOME/.local/bin:$PATH"
 fi
 
 echo "[PC-MCP] Linked CLI -> $BIN_TARGET"
 
-# Default to Quick Tunnel if no tunnel mode was configured yet, unless --no-tunnel passed
+# Default to Quick Tunnel unless --no-tunnel or another mode was passed
 TUNNEL_ARG="${1:-quick}"
 if [ "$TUNNEL_ARG" = "quick" ]; then
   node "$CLI_JS" tunnel quick
 fi
 
-if command -v systemctl >/dev/null 2>&1; then
-  node "$CLI_JS" service install
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+  if ! node "$CLI_JS" service install; then
+    echo "[PC-MCP] Warning: user systemd bus unavailable in current SSH session. Run as root (sudo) or start directly with:"
+    echo "  nohup node \"$CLI_JS\" serve >/tmp/pc-mcp.log 2>&1 &"
+  fi
 else
-  echo "[PC-MCP] systemd not detected (e.g. container/WSL without systemd). Start directly with:"
+  echo "[PC-MCP] systemd not active (e.g. Docker container / WSL without systemd). Start directly with:"
   echo "  node \"$CLI_JS\" serve"
 fi

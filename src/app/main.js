@@ -1,15 +1,23 @@
 import { spawnSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { deflateSync } from 'node:zlib'
-import { app, BrowserWindow, clipboard, ipcMain, Menu, nativeImage, screen, shell, Tray } from 'electron'
+import { app, BrowserWindow, clipboard, ipcMain, Menu, nativeImage, net, screen, shell, Tray } from 'electron'
 import { createPcMcpRuntime } from '../core/runtime.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const PROJECT_ROOT = resolve(__dirname, '..', '..')
 const FLYOUT_WIDTH = 392
 const FLYOUT_HEIGHT = 480
+
+if (process.platform === 'win32') {
+  app.setAppUserModelId('com.alps.pcmcp')
+}
+
+const gotLock = app.requestSingleInstanceLock()
+if (!gotLock) {
+  app.exit(0)
+}
 
 // Pure-JS 32x32 RGBA PNG generator so the Windows system tray icon is always crisp without external binary assets.
 const CRC_TABLE = (() => {
@@ -44,10 +52,9 @@ function createTrayIconImage(dotRgb = [59, 130, 246]) {
 
   for (let y = 0; y < h; y++) {
     const rowStart = y * (1 + w * 4)
-    raw[rowStart] = 0 // Filter type 0
+    raw[rowStart] = 0
     for (let x = 0; x < w; x++) {
       const px = rowStart + 1 + x * 4
-      // Status indicator dot at bottom-right (cx=24.5, cy=24.5, r=6)
       const dxDot = x - 24.5
       const dyDot = y - 24.5
       const distDot = Math.hypot(dxDot, dyDot)
@@ -66,12 +73,10 @@ function createTrayIconImage(dotRgb = [59, 130, 246]) {
         continue
       }
 
-      // Rounded squircle body (x in 2..28, y in 2..28, radius 7)
       const cx = Math.min(Math.max(x, 9), 21)
       const cy = Math.min(Math.max(y, 9), 21)
       const distBox = Math.hypot(x - cx, y - cy)
       if (x >= 2 && x <= 28 && y >= 2 && y <= 28 && distBox <= 7.2) {
-        // Draw stylized monitor/terminal glyph '>' inside
         const isMonitorFrame = (x >= 7 && x <= 23 && (y === 8 || y === 20))
           || (y >= 8 && y <= 20 && (x === 7 || x === 23))
           || (y === 23 && x >= 11 && x <= 19)
@@ -86,7 +91,6 @@ function createTrayIconImage(dotRgb = [59, 130, 246]) {
           raw[px + 2] = 255
           raw[px + 3] = 255
         } else {
-          // Subtle gradient dark blue-slate fill
           raw[px] = 25
           raw[px + 1] = 35
           raw[px + 2] = 56
@@ -101,8 +105,8 @@ function createTrayIconImage(dotRgb = [59, 130, 246]) {
   const ihdr = Buffer.alloc(13)
   ihdr.writeUInt32BE(w, 0)
   ihdr.writeUInt32BE(h, 4)
-  ihdr[8] = 8 // bit depth
-  ihdr[9] = 6 // RGBA
+  ihdr[8] = 8
+  ihdr[9] = 6
   const png = Buffer.concat([
     Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
     pngChunk('IHDR', ihdr),
@@ -121,10 +125,6 @@ function createWindowsAutoStartController() {
       const exePath = process.env.PORTABLE_EXECUTABLE_FILE || process.execPath
       return `"${exePath}" --hidden`
     }
-    const vbsPath = join(PROJECT_ROOT, 'Start-PC-MCP.vbs')
-    if (existsSync(vbsPath)) {
-      return `wscript.exe "${vbsPath}"`
-    }
     return `"${process.execPath}" "${PROJECT_ROOT}" --hidden`
   }
 
@@ -140,9 +140,21 @@ function createWindowsAutoStartController() {
         return
       }
       if (enabled) {
-        spawnSync('reg', ['add', regKey, '/v', regName, '/t', 'REG_SZ', '/d', buildLaunchCommand(), '/f'], { windowsHide: true })
+        const res = spawnSync('reg', ['add', regKey, '/v', regName, '/t', 'REG_SZ', '/d', buildLaunchCommand(), '/f'], {
+          windowsHide: true,
+          encoding: 'utf8',
+        })
+        if (res.status !== 0) {
+          throw new Error((res.stderr || res.stdout || '写入开机自启注册表失败').trim())
+        }
       } else {
-        spawnSync('reg', ['delete', regKey, '/v', regName, '/f'], { windowsHide: true })
+        const query = spawnSync('reg', ['query', regKey, '/v', regName], { windowsHide: true })
+        if (query.status === 0) {
+          const del = spawnSync('reg', ['delete', regKey, '/v', regName, '/f'], { windowsHide: true, encoding: 'utf8' })
+          if (del.status !== 0) {
+            throw new Error((del.stderr || del.stdout || '移除开机自启注册表失败').trim())
+          }
+        }
       }
     },
   }
@@ -153,37 +165,57 @@ let flyout = null
 let runtime = null
 let pinned = false
 let isQuitting = false
+let shutdownPromise = null
 let lastBlurHideAt = 0
+let suppressBlurUntil = 0
 
-const gotLock = app.requestSingleInstanceLock()
-if (!gotLock) {
-  app.quit()
-}
+function computeFlyoutBounds(trayBounds, { fromTrayClick = false } = {}) {
+  const hasTrayRect = Boolean(trayBounds && trayBounds.width > 0 && trayBounds.height > 0)
+  const primary = screen.getPrimaryDisplay()
 
-function computeFlyoutPosition(trayBounds) {
-  const anchorPoint = trayBounds && (trayBounds.x !== 0 || trayBounds.y !== 0)
-    ? { x: trayBounds.x + Math.round(trayBounds.width / 2), y: trayBounds.y + Math.round(trayBounds.height / 2) }
-    : screen.getCursorScreenPoint()
-  const display = screen.getDisplayNearestPoint(anchorPoint) || screen.getPrimaryDisplay()
-  const area = display.workArea
-
-  let x = anchorPoint.x - Math.round(FLYOUT_WIDTH / 2)
-  let y = area.y + area.height - FLYOUT_HEIGHT - 10
-
-  // If taskbar is at the top of the screen
-  if (area.y > display.bounds.y) {
-    y = area.y + 10
+  let display = primary
+  let anchorPoint = null
+  if (hasTrayRect) {
+    anchorPoint = {
+      x: trayBounds.x + Math.round(trayBounds.width / 2),
+      y: trayBounds.y + Math.round(trayBounds.height / 2),
+    }
+    display = screen.getDisplayNearestPoint(anchorPoint) || primary
+  } else if (fromTrayClick) {
+    anchorPoint = screen.getCursorScreenPoint()
+    display = screen.getDisplayNearestPoint(anchorPoint) || primary
   }
 
-  x = Math.max(area.x + 10, Math.min(x, area.x + area.width - FLYOUT_WIDTH - 10))
-  y = Math.max(area.y + 10, Math.min(y, area.y + area.height - FLYOUT_HEIGHT - 10))
-  return { x, y }
+  const area = display.workArea
+  const height = Math.max(340, Math.min(FLYOUT_HEIGHT, area.height - 20))
+  const width = Math.min(FLYOUT_WIDTH, area.width - 20)
+
+  let x = anchorPoint
+    ? anchorPoint.x - Math.round(width / 2)
+    : area.x + area.width - width - 10
+
+  const topGap = area.y - display.bounds.y
+  const bottomGap = (display.bounds.y + display.bounds.height) - (area.y + area.height)
+  const placeAtTop = hasTrayRect
+    ? anchorPoint.y < area.y + Math.round(area.height / 2)
+    : topGap > bottomGap && topGap >= 24
+
+  let y = placeAtTop
+    ? area.y + 10
+    : area.y + area.height - height - 10
+
+  x = Math.max(area.x + 10, Math.min(x, area.x + area.width - width - 10))
+  y = Math.max(area.y + 10, Math.min(y, area.y + area.height - height - 10))
+  return { x, y, width, height }
 }
 
-function showFlyout(trayBounds) {
+function showFlyout(trayBounds, { fromTrayClick = false, graceMs = 350 } = {}) {
   if (!flyout || flyout.isDestroyed()) return
-  const pos = computeFlyoutPosition(trayBounds || tray?.getBounds())
-  flyout.setPosition(pos.x, pos.y, false)
+  suppressBlurUntil = Math.max(suppressBlurUntil, Date.now() + graceMs)
+  const rect = computeFlyoutBounds(trayBounds || tray?.getBounds(), { fromTrayClick })
+  // Set bounds twice to prevent Windows mixed-DPI scale distortion on frameless windows
+  flyout.setBounds(rect, false)
+  flyout.setBounds(rect, false)
   flyout.show()
   flyout.focus()
 }
@@ -193,28 +225,37 @@ function hideFlyout() {
   flyout.hide()
 }
 
-function toggleFlyout() {
-  if (!flyout || flyout.isDestroyed()) return
-  if (flyout.isVisible()) {
-    hideFlyout()
-    return
-  }
-  // Prevent clicking tray icon from immediately reopening right after blur auto-hid it.
-  if (Date.now() - lastBlurHideAt < 200) return
-  showFlyout(tray?.getBounds())
+async function performShutdown() {
+  if (shutdownPromise) return shutdownPromise
+  isQuitting = true
+  shutdownPromise = (async () => {
+    try { flyout?.hide() } catch {}
+    if (tray) {
+      try { tray.destroy() } catch {}
+      tray = null
+    }
+    if (runtime) {
+      const current = runtime
+      runtime = null
+      await current.dispose().catch(() => {})
+    }
+  })()
+  return shutdownPromise
 }
 
 async function refreshTrayState() {
-  if (!tray || !runtime) return
+  if (!tray || !runtime || isQuitting) return
   const snap = await runtime.getSnapshot()
-  let dot = [100, 116, 139] // gray when stopped
+  if (!tray || isQuitting) return
+
+  let dot = [100, 116, 139]
   let statusLabel = '已暂停'
   if (snap.running) {
-    if (snap.publicMcpUrl && (snap.settings.tunnelMode === 'none' || snap.tunnel.status === 'running')) {
-      dot = [34, 197, 94] // green when public ready
+    if (snap.publicMcpUrl) {
+      dot = [34, 197, 94]
       statusLabel = '公网已连通'
     } else {
-      dot = [59, 130, 246] // blue when local active
+      dot = [59, 130, 246]
       statusLabel = '本机运行中'
     }
   }
@@ -229,7 +270,7 @@ async function refreshTrayState() {
     { type: 'separator' },
     {
       label: flyout?.isVisible() ? '隐藏面板' : '打开配置面板',
-      click: () => (flyout?.isVisible() ? hideFlyout() : showFlyout()),
+      click: () => (flyout?.isVisible() ? hideFlyout() : showFlyout(tray?.getBounds())),
     },
     {
       label: snap.publicMcpUrl ? '复制公网 MCP 地址' : '复制本机 MCP 地址',
@@ -242,23 +283,22 @@ async function refreshTrayState() {
     { type: 'separator' },
     {
       label: snap.settings.enabled ? '暂停 MCP 服务' : '启动 MCP 服务',
-      click: () => { void runtime.handleAction({ action: 'toggle_enabled' }) },
+      click: () => { void runtime?.handleAction({ action: 'toggle_enabled' }) },
     },
     {
       label: '开机自动启动',
       type: 'checkbox',
       checked: Boolean(snap.settings.autoStart),
       click: item => {
-        void runtime.handleAction({ action: 'save_settings', settings: { autoStart: item.checked } })
+        void runtime?.handleAction({ action: 'save_settings', settings: { autoStart: item.checked } })
       },
     },
     { type: 'separator' },
     {
       label: '彻底退出 PC-MCP',
       click: async () => {
-        isQuitting = true
-        await runtime?.dispose()
-        app.quit()
+        await performShutdown()
+        app.exit(0)
       },
     },
   ])
@@ -295,6 +335,9 @@ function createFlyoutWindow() {
   flyout.loadFile(join(__dirname, 'ui', 'index.html'))
 
   flyout.on('blur', () => {
+    if (Date.now() < suppressBlurUntil) return
+    const tun = runtime?.tunnel?.snapshot?.()
+    if (tun?.installing || tun?.installingNgrok) return
     if (!pinned && flyout?.isVisible()) {
       lastBlurHideAt = Date.now()
       flyout.hide()
@@ -309,73 +352,88 @@ function createFlyoutWindow() {
   })
 }
 
-app.on('second-instance', () => {
-  showFlyout()
-})
-
-app.whenReady().then(async () => {
-  if (process.platform === 'darwin') app.dock?.hide()
-
-  runtime = createPcMcpRuntime({
-    autoStartController: createWindowsAutoStartController(),
-    onStateChange: () => { void refreshTrayState() },
+if (gotLock) {
+  app.on('second-instance', () => {
+    app.focus({ steal: true })
+    showFlyout(tray?.getBounds(), { graceMs: 1100 })
   })
 
-  ipcMain.handle('pcmcp:action', async (_event, payload) => {
-    if (payload?.action === 'set_pinned') {
-      pinned = Boolean(payload.pinned)
-      const snap = await runtime.getSnapshot()
-      return { ...snap, pinned }
-    }
-    if (payload?.action === 'hide_window') {
-      hideFlyout()
-      return { ok: true }
-    }
-    if (payload?.action === 'quit_app') {
-      isQuitting = true
-      await runtime.dispose()
-      app.quit()
-      return { ok: true }
-    }
-    if (payload?.action === 'open_external' && payload.url) {
-      await shell.openExternal(String(payload.url))
-      return { ok: true }
-    }
-    if (payload?.action === 'copy_text') {
-      clipboard.writeText(String(payload.text ?? ''))
-      return { ok: true }
-    }
-    if (payload?.action === 'tunnel_login') {
-      // Pin automatically during browser login so the flyout doesn't auto-hide when browser opens!
-      pinned = true
-    }
-    const res = await runtime.handleAction(payload)
-    if (res?.loginInfo?.loginUrl) {
-      await shell.openExternal(res.loginInfo.loginUrl).catch(() => {})
-    }
-    void refreshTrayState()
-    return { ...res, pinned }
-  })
+  app.whenReady().then(async () => {
+    if (process.platform === 'darwin') app.dock?.hide()
 
-  tray = new Tray(createTrayIconImage([59, 130, 246]))
-  tray.on('click', (_event, bounds) => {
-    if (flyout?.isVisible()) hideFlyout()
-    else if (Date.now() - lastBlurHideAt >= 200) showFlyout(bounds)
-  })
-  tray.on('double-click', (_event, bounds) => showFlyout(bounds))
-
-  createFlyoutWindow()
-  await runtime.start()
-  await refreshTrayState()
-
-  const startHidden = process.argv.includes('--hidden') || process.argv.includes('--background')
-  if (!startHidden) {
-    flyout.webContents.once('did-finish-load', () => {
-      showFlyout(tray.getBounds())
+    runtime = createPcMcpRuntime({
+      // Use Chromium's net.fetch so Windows System Proxy (Clash / v2rayN / PAC / corporate certs) works out of the box!
+      fetchImpl: (url, init) => net.fetch(url, init),
+      isDesktopApp: true,
+      autoStartController: createWindowsAutoStartController(),
+      onStateChange: () => { void refreshTrayState() },
     })
-  }
-})
 
-app.on('before-quit', () => {
-  isQuitting = true
-})
+    ipcMain.handle('pcmcp:action', async (_event, payload) => {
+      if (payload?.action === 'set_pinned') {
+        pinned = Boolean(payload.pinned)
+        const snap = await runtime.getSnapshot()
+        return { ...snap, pinned }
+      }
+      if (payload?.action === 'hide_window') {
+        hideFlyout()
+        return { ok: true }
+      }
+      if (payload?.action === 'quit_app') {
+        await performShutdown()
+        app.exit(0)
+        return { ok: true }
+      }
+      if (payload?.action === 'open_external' && payload.url) {
+        suppressBlurUntil = Date.now() + 800
+        await shell.openExternal(String(payload.url))
+        return { ok: true }
+      }
+      if (payload?.action === 'copy_text') {
+        clipboard.writeText(String(payload.text ?? ''))
+        return { ok: true }
+      }
+      if (payload?.action === 'tunnel_login') {
+        // Keep flyout pinned while user completes browser OAuth login
+        pinned = true
+      }
+      const res = await runtime.handleAction(payload)
+      if (res?.loginInfo?.loginUrl) {
+        await shell.openExternal(res.loginInfo.loginUrl).catch(() => {})
+      }
+      void refreshTrayState()
+      return { ...res, pinned }
+    })
+
+    tray = new Tray(createTrayIconImage([59, 130, 246]))
+    tray.on('click', (_event, bounds) => {
+      if (flyout?.isVisible()) hideFlyout()
+      else if (Date.now() - lastBlurHideAt >= 200) showFlyout(bounds, { fromTrayClick: true })
+    })
+    tray.on('double-click', (_event, bounds) => showFlyout(bounds, { fromTrayClick: true }))
+
+    await runtime.start()
+    createFlyoutWindow()
+    await refreshTrayState()
+
+    const startHidden = process.argv.includes('--hidden') || process.argv.includes('--background')
+    if (!startHidden) {
+      if (flyout.webContents.isLoadingMainFrame()) {
+        flyout.webContents.once('did-finish-load', () => {
+          showFlyout(tray?.getBounds(), { graceMs: 800 })
+        })
+      } else {
+        showFlyout(tray?.getBounds(), { graceMs: 800 })
+      }
+    }
+  })
+
+  app.on('before-quit', event => {
+    if (!shutdownPromise) {
+      event.preventDefault()
+      void performShutdown().finally(() => {
+        app.exit(0)
+      })
+    }
+  })
+}

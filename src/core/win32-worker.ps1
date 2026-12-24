@@ -1,12 +1,13 @@
 $ErrorActionPreference = 'Stop'
-[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
-[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-$OutputEncoding = [Console]::OutputEncoding
-
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-Add-Type -AssemblyName UIAutomationClient
-Add-Type -AssemblyName UIAutomationTypes
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+try {
+  [Console]::InputEncoding = $utf8NoBom
+  [Console]::OutputEncoding = $utf8NoBom
+} catch {}
+$OutputEncoding = $utf8NoBom
+$stdinReader = [System.IO.StreamReader]::new([Console]::OpenStandardInput(), $utf8NoBom)
+$stdoutWriter = [System.IO.StreamWriter]::new([Console]::OpenStandardOutput(), $utf8NoBom)
+$stdoutWriter.AutoFlush = $true
 
 Add-Type -TypeDefinition @"
 using System;
@@ -23,6 +24,7 @@ public class PcMcpWin32 {
 
   public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
+  [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
   [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
@@ -43,6 +45,9 @@ public class PcMcpWin32 {
   [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT lpPoint);
   [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, int dx, int dy, int dwData, UIntPtr dwExtraInfo);
   [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+  [DllImport("user32.dll")] public static extern uint MapVirtualKey(uint uCode, uint uMapType);
+  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
+  [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
 
   [StructLayout(LayoutKind.Sequential)]
   public struct INPUT {
@@ -64,17 +69,38 @@ public class PcMcpWin32 {
   [DllImport("user32.dll", SetLastError = true)]
   public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
 
+  public static void EnablePerMonitorDpi() {
+    try {
+      if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return;
+    } catch {}
+    try { SetProcessDPIAware(); } catch {}
+  }
+
+  public static bool IsWindowCloaked(IntPtr hWnd) {
+    try {
+      int cloaked = 0;
+      if (DwmGetWindowAttribute(hWnd, 14, out cloaked, 4) == 0) {
+        return cloaked != 0;
+      }
+    } catch {}
+    return false;
+  }
+
   public static void ForceForeground(IntPtr hWnd) {
+    if (hWnd == IntPtr.Zero) return;
     if (IsIconic(hWnd)) ShowWindow(hWnd, 9);
     IntPtr fg = GetForegroundWindow();
-    uint fgPid;
-    uint fgThread = GetWindowThreadProcessId(fg, out fgPid);
+    uint fgPid = 0;
+    uint fgThread = fg != IntPtr.Zero ? GetWindowThreadProcessId(fg, out fgPid) : 0;
     uint curThread = GetCurrentThreadId();
-    if (fgThread != curThread) {
+    if (fgThread != 0 && fgThread != curThread) {
       AttachThreadInput(curThread, fgThread, true);
-      BringWindowToTop(hWnd);
-      SetForegroundWindow(hWnd);
-      AttachThreadInput(curThread, fgThread, false);
+      try {
+        BringWindowToTop(hWnd);
+        SetForegroundWindow(hWnd);
+      } finally {
+        AttachThreadInput(curThread, fgThread, false);
+      }
     } else {
       BringWindowToTop(hWnd);
       SetForegroundWindow(hWnd);
@@ -83,8 +109,18 @@ public class PcMcpWin32 {
 
   public static void SendUnicodeString(string text) {
     if (string.IsNullOrEmpty(text)) return;
+    string normalized = text.Replace("\r\n", "\n").Replace("\r", "\n");
     var list = new List<INPUT>();
-    foreach (char ch in text) {
+    foreach (char ch in normalized) {
+      if (ch == '\n' || ch == '\t') {
+        ushort vk = (ushort)(ch == '\n' ? 0x0D : 0x09);
+        ushort scan = (ushort)MapVirtualKey(vk, 0);
+        var kd = new INPUT(); kd.type = 1; kd.ki.wVk = vk; kd.ki.wScan = scan; kd.ki.dwFlags = 0;
+        var ku = new INPUT(); ku.type = 1; ku.ki.wVk = vk; ku.ki.wScan = scan; ku.ki.dwFlags = 0x0002;
+        list.Add(kd);
+        list.Add(ku);
+        continue;
+      }
       var down = new INPUT();
       down.type = 1;
       down.ki.wVk = 0;
@@ -100,22 +136,56 @@ public class PcMcpWin32 {
       list.Add(up);
     }
     var arr = list.ToArray();
-    SendInput((uint)arr.Length, arr, Marshal.SizeOf(typeof(INPUT)));
+    uint sent = SendInput((uint)arr.Length, arr, Marshal.SizeOf(typeof(INPUT)));
+    if (sent == 0 && arr.Length > 0) {
+      throw new InvalidOperationException("SendInput blocked by Windows UIPI (target foreground window may be running as Administrator).");
+    }
   }
 }
 "@
 
-[PcMcpWin32]::SetProcessDPIAware() | Out-Null
+[PcMcpWin32]::EnablePerMonitorDpi()
+
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
 
 $VkMap = @{
   'CTRL' = 0x11; 'CONTROL' = 0x11; 'ALT' = 0x12; 'SHIFT' = 0x10;
-  'WIN' = 0x5B; 'LWIN' = 0x5B; 'META' = 0x5B;
+  'WIN' = 0x5B; 'LWIN' = 0x5B; 'RWIN' = 0x5C; 'META' = 0x5B;
   'ENTER' = 0x0D; 'RETURN' = 0x0D; 'TAB' = 0x09; 'ESC' = 0x1B; 'ESCAPE' = 0x1B;
   'SPACE' = 0x20; 'BACKSPACE' = 0x08; 'BS' = 0x08; 'DELETE' = 0x2E; 'DEL' = 0x2E; 'INSERT' = 0x2D;
   'HOME' = 0x24; 'END' = 0x23; 'PAGEUP' = 0x21; 'PGUP' = 0x21; 'PAGEDOWN' = 0x22; 'PGDN' = 0x22;
   'UP' = 0x26; 'DOWN' = 0x28; 'LEFT' = 0x25; 'RIGHT' = 0x27;
   'F1' = 0x70; 'F2' = 0x71; 'F3' = 0x72; 'F4' = 0x73; 'F5' = 0x74; 'F6' = 0x75;
-  'F7' = 0x76; 'F8' = 0x77; 'F9' = 0x78; 'F10' = 0x79; 'F11' = 0x7A; 'F12' = 0x7B
+  'F7' = 0x76; 'F8' = 0x77; 'F9' = 0x78; 'F10' = 0x79; 'F11' = 0x7A; 'F12' = 0x7B;
+  '/' = 0xBF; '?' = 0xBF; ',' = 0xBC; '.' = 0xBE; '-' = 0xBD; 'MINUS' = 0xBD;
+  '=' = 0xBB; '+' = 0xBB; 'PLUS' = 0xBB; '[' = 0xDB; ']' = 0xDD; '\' = 0xDC;
+  ';' = 0xBA; "'" = 0xDE; '`' = 0xC0; '~' = 0xC0
+}
+$ExtendedVks = @(0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B, 0x5C)
+
+function Split-HotkeyTokens([string]$keysStr) {
+  $raw = $keysStr.Trim()
+  if (-not $raw) { throw 'keys cannot be empty for hotkey.' }
+  $tokens = New-Object System.Collections.Generic.List[string]
+  $buf = ''
+  for ($i = 0; $i -lt $raw.Length; $i++) {
+    $ch = $raw[$i]
+    if ($ch -eq '+') {
+      if ($buf.Length -gt 0) {
+        $tokens.Add($buf)
+        $buf = ''
+      } else {
+        $tokens.Add('+')
+      }
+    } else {
+      $buf += $ch
+    }
+  }
+  if ($buf.Length -gt 0) { $tokens.Add($buf) }
+  return ,$tokens.ToArray()
 }
 
 function Resolve-Vk([string]$token) {
@@ -125,9 +195,11 @@ function Resolve-Vk([string]$token) {
     $c = [int][char]$u[0]
     if (($c -ge 48 -and $c -le 57) -or ($c -ge 65 -and $c -le 90)) { return [byte]$c }
   }
-  $k = [System.Windows.Forms.Keys]::None
-  if ([Enum]::TryParse($token.Trim(), $true, [ref]$k)) {
-    return [byte](([int]$k) -band 0xFF)
+  if ($u -notmatch '^\d+$') {
+    $k = [System.Windows.Forms.Keys]::None
+    if ([Enum]::TryParse($token.Trim(), $true, [ref]$k) -and [Enum]::IsDefined([System.Windows.Forms.Keys], $k)) {
+      return [byte](([int]$k) -band 0xFF)
+    }
   }
   throw "Unsupported key token: $token"
 }
@@ -138,6 +210,7 @@ function Get-VisibleWindows() {
   $cb = [PcMcpWin32+EnumWindowsProc]{
     param([IntPtr]$hWnd, [IntPtr]$lParam)
     if (-not [PcMcpWin32]::IsWindowVisible($hWnd)) { return $true }
+    if ([PcMcpWin32]::IsWindowCloaked($hWnd)) { return $true }
     $len = [PcMcpWin32]::GetWindowTextLength($hWnd)
     if ($len -le 0) { return $true }
     $sb = New-Object System.Text.StringBuilder ($len + 2)
@@ -148,7 +221,8 @@ function Get-VisibleWindows() {
     [PcMcpWin32]::GetWindowRect($hWnd, [ref]$rect) | Out-Null
     $w = $rect.Right - $rect.Left
     $h = $rect.Bottom - $rect.Top
-    if ($w -le 0 -and $h -le 0 -and -not [PcMcpWin32]::IsIconic($hWnd)) { return $true }
+    $iconic = [PcMcpWin32]::IsIconic($hWnd)
+    if (($w -le 0 -or $h -le 0) -and -not $iconic) { return $true }
     [uint32]$wPid = 0
     [PcMcpWin32]::GetWindowThreadProcessId($hWnd, [ref]$wPid) | Out-Null
     $procName = ''
@@ -159,7 +233,7 @@ function Get-VisibleWindows() {
       process_name = $procName
       title = $title
       is_foreground = ($hWnd -eq $fg)
-      is_minimized = [PcMcpWin32]::IsIconic($hWnd)
+      is_minimized = $iconic
       is_maximized = [PcMcpWin32]::IsZoomed($hWnd)
       bounds = [ordered]@{ x = $rect.Left; y = $rect.Top; width = $w; height = $h }
     })
@@ -174,16 +248,21 @@ function Find-TargetWindow($req) {
   if ($req.title) {
     $needle = [string]$req.title
     foreach ($w in (Get-VisibleWindows)) {
-      if ($w.title -like "*$needle*" -or $w.process_name -like "*$needle*") {
+      if (
+        ($w.title -and $w.title.IndexOf($needle, [StringComparison]::OrdinalIgnoreCase) -ge 0) -or
+        ($w.process_name -and $w.process_name.IndexOf($needle, [StringComparison]::OrdinalIgnoreCase) -ge 0)
+      ) {
         return [IntPtr][int64]$w.hwnd
       }
     }
     throw "No visible window matching: $needle"
   }
-  return [PcMcpWin32]::GetForegroundWindow()
+  $fg = [PcMcpWin32]::GetForegroundWindow()
+  if ($fg -eq [IntPtr]::Zero) { throw 'No active foreground window.' }
+  return $fg
 }
 
-while ($null -ne ($line = [Console]::In.ReadLine())) {
+while ($null -ne ($line = $stdinReader.ReadLine())) {
   if (-not $line.Trim()) { continue }
   $reqId = ''
   try {
@@ -214,76 +293,108 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
       }
       'screen_capture' {
         $bx = 0; $by = 0; $bw = 0; $bh = 0
+        $targetHwnd = [IntPtr]::Zero
         if ($req.region) {
           $bx = [int]$req.region.x; $by = [int]$req.region.y
           $bw = [int]$req.region.width; $bh = [int]$req.region.height
         } elseif ($req.hwnd -or $req.title) {
-          $hWnd = Find-TargetWindow $req
-          if ([PcMcpWin32]::IsIconic($hWnd)) { [PcMcpWin32]::ShowWindow($hWnd, 9) | Out-Null; Start-Sleep -Milliseconds 120 }
-          $rect = New-Object PcMcpWin32+RECT
-          [PcMcpWin32]::GetWindowRect($hWnd, [ref]$rect) | Out-Null
-          $bx = $rect.Left; $by = $rect.Top
-          $bw = $rect.Right - $rect.Left; $bh = $rect.Bottom - $rect.Top
+          $targetHwnd = Find-TargetWindow $req
+          if ([PcMcpWin32]::IsIconic($targetHwnd)) {
+            [PcMcpWin32]::ShowWindow($targetHwnd, 9) | Out-Null
+            Start-Sleep -Milliseconds 260
+          }
+          $r = New-Object PcMcpWin32+RECT
+          [PcMcpWin32]::GetWindowRect($targetHwnd, [ref]$r) | Out-Null
+          $bx = $r.Left; $by = $r.Top; $bw = $r.Right - $r.Left; $bh = $r.Bottom - $r.Top
+          if ($bx -le -30000 -or $by -le -30000) {
+            throw 'Target window is minimized and could not be restored.'
+          }
         } elseif ($null -ne $req.display_index) {
           $screens = [System.Windows.Forms.Screen]::AllScreens
           $idx = [int]$req.display_index
-          if ($idx -lt 0 -or $idx -ge $screens.Length) { throw "Invalid display_index $idx (available: $($screens.Length))" }
+          if ($idx -lt 0 -or $idx -ge $screens.Length) { throw "Display index $idx out of range (0..$($screens.Length - 1))" }
           $b = $screens[$idx].Bounds
           $bx = $b.X; $by = $b.Y; $bw = $b.Width; $bh = $b.Height
         } else {
           $vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
           $bx = $vs.X; $by = $vs.Y; $bw = $vs.Width; $bh = $vs.Height
         }
-        if ($bw -le 0 -or $bh -le 0) { throw "Invalid capture bounds ($bw x $bh)" }
 
-        $bmp = New-Object System.Drawing.Bitmap($bw, $bh)
-        $g = [System.Drawing.Graphics]::FromImage($bmp)
-        $g.CopyFromScreen($bx, $by, 0, 0, $bmp.Size)
-        $g.Dispose()
+        if ($bw -le 0 -or $bh -le 0) { throw "Invalid capture bounds (${bw}x${bh})" }
 
-        $outBmp = $bmp
-        $maxW = if ($req.max_width) { [int]$req.max_width } else { 0 }
-        if ($maxW -gt 0 -and $bmp.Width -gt $maxW) {
-          $ratio = $maxW / [double]$bmp.Width
-          $nh = [Math]::Max(1, [int][Math]::Round($bmp.Height * $ratio))
-          $scaled = New-Object System.Drawing.Bitmap($maxW, $nh)
-          $sg = [System.Drawing.Graphics]::FromImage($scaled)
-          $sg.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-          $sg.DrawImage($bmp, 0, 0, $maxW, $nh)
-          $sg.Dispose()
-          $bmp.Dispose()
-          $outBmp = $scaled
-        }
+        $bmp = $null; $g = $null; $scaled = $null; $sg = $null; $ms = $null
+        try {
+          $bmp = New-Object System.Drawing.Bitmap($bw, $bh)
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $printed = $false
+          if ($targetHwnd -ne [IntPtr]::Zero) {
+            $hdc = $g.GetHdc()
+            try {
+              $printed = [PcMcpWin32]::PrintWindow($targetHwnd, $hdc, 2)
+            } finally {
+              $g.ReleaseHdc($hdc)
+            }
+          }
+          if (-not $printed) {
+            $g.CopyFromScreen($bx, $by, 0, 0, $bmp.Size)
+          }
+          $g.Dispose(); $g = $null
 
-        $ms = New-Object System.IO.MemoryStream
-        $outBmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
-        $finalW = $outBmp.Width
-        $finalH = $outBmp.Height
-        $outBmp.Dispose()
-        $bytes = $ms.ToArray()
-        $ms.Dispose()
+          $outBmp = $bmp
+          $maxW = if ($null -ne $req.max_width) { [int]$req.max_width } else { 0 }
+          if ($maxW -gt 0 -and $bmp.Width -gt $maxW) {
+            $ratio = $maxW / [double]$bmp.Width
+            $nh = [Math]::Max(1, [int][Math]::Round($bmp.Height * $ratio))
+            $scaled = New-Object System.Drawing.Bitmap($maxW, $nh)
+            $sg = [System.Drawing.Graphics]::FromImage($scaled)
+            $sg.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+            $sg.DrawImage($bmp, 0, 0, $maxW, $nh)
+            $sg.Dispose(); $sg = $null
+            $bmp.Dispose(); $bmp = $null
+            $outBmp = $scaled
+          }
 
-        $res = @{
-          origin_x = $bx
-          origin_y = $by
-          capture_width = $bw
-          capture_height = $bh
-          image_width = $finalW
-          image_height = $finalH
-          screens = [System.Windows.Forms.Screen]::AllScreens.Length
-          base64 = [Convert]::ToBase64String($bytes)
+          $ms = New-Object System.IO.MemoryStream
+          $outBmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+          $finalW = $outBmp.Width
+          $finalH = $outBmp.Height
+          $bytes = $ms.ToArray()
+
+          $res = @{
+            origin_x = $bx
+            origin_y = $by
+            capture_width = $bw
+            capture_height = $bh
+            image_width = $finalW
+            image_height = $finalH
+            scale_x = [Math]::Round($bw / [double]$finalW, 4)
+            scale_y = [Math]::Round($bh / [double]$finalH, 4)
+            screens = [System.Windows.Forms.Screen]::AllScreens.Length
+            base64 = [Convert]::ToBase64String($bytes)
+          }
+        } finally {
+          if ($sg) { $sg.Dispose() }
+          if ($g) { $g.Dispose() }
+          if ($scaled) { $scaled.Dispose() }
+          if ($bmp) { $bmp.Dispose() }
+          if ($ms) { $ms.Dispose() }
         }
       }
       'ui_tree' {
         $hWnd = Find-TargetWindow $req
         $root = [System.Windows.Automation.AutomationElement]::FromHandle($hWnd)
         if ($null -eq $root) { throw "Cannot inspect UIAutomation element for hwnd $([int64]$hWnd)" }
-        $maxItems = if ($req.max_items) { [int]$req.max_items } else { 120 }
-        $maxDepth = if ($req.max_depth) { [int]$req.max_depth } else { 6 }
+        $maxItems = if ($req.max_items) { [Math]::Min(500, [Math]::Max(1, [int]$req.max_items)) } else { 120 }
+        $maxDepth = if ($req.max_depth) { [Math]::Min(12, [Math]::Max(1, [int]$req.max_depth)) } else { 6 }
         $elements = New-Object System.Collections.ArrayList
+        $script:visitedNodes = 0
+        $maxVisited = 1500
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
 
         function Walk-Ui($el, [int]$depth) {
           if ($elements.Count -ge $maxItems -or $depth -gt $maxDepth -or $null -eq $el) { return }
+          if ($script:visitedNodes -ge $maxVisited -or $sw.ElapsedMilliseconds -ge 8000) { return }
+          $script:visitedNodes += 1
           try {
             $cur = $el.Current
             if (-not $cur.IsOffscreen) {
@@ -307,11 +418,11 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
               }
             }
           } catch {}
-          if ($elements.Count -ge $maxItems -or $depth -ge $maxDepth) { return }
+          if ($elements.Count -ge $maxItems -or $depth -ge $maxDepth -or $script:visitedNodes -ge $maxVisited -or $sw.ElapsedMilliseconds -ge 8000) { return }
           try {
             $walker = [System.Windows.Automation.TreeWalker]::ControlViewWalker
             $child = $walker.GetFirstChild($el)
-            while ($null -ne $child -and $elements.Count -lt $maxItems) {
+            while ($null -ne $child -and $elements.Count -lt $maxItems -and $script:visitedNodes -lt $maxVisited -and $sw.ElapsedMilliseconds -lt 8000) {
               Walk-Ui $child ($depth + 1)
               $child = $walker.GetNextSibling($child)
             }
@@ -319,10 +430,12 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         }
 
         Walk-Ui $root 0
+        $sw.Stop()
         $res = @{
           hwnd = [int64]$hWnd
           window_title = $root.Current.Name
           count = $elements.Count
+          visited_nodes = $script:visitedNodes
           elements = ,$elements.ToArray()
         }
       }
@@ -358,21 +471,31 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
             [PcMcpWin32]::mouse_event(0x0040, 0, 0, 0, [UIntPtr]::Zero)
           }
           'drag' {
-            [PcMcpWin32]::SetCursorPos([int]$req.from_x, [int]$req.from_y) | Out-Null
+            if ($null -eq $req.x -or $null -eq $req.y) { throw 'x and y destination coordinates are required for drag.' }
+            $curPt = New-Object PcMcpWin32+POINT
+            [PcMcpWin32]::GetCursorPos([ref]$curPt) | Out-Null
+            $fx = if ($null -ne $req.from_x) { [int]$req.from_x } else { $curPt.X }
+            $fy = if ($null -ne $req.from_y) { [int]$req.from_y } else { $curPt.Y }
+            $tx = [int]$req.x
+            $ty = [int]$req.y
+            [PcMcpWin32]::SetCursorPos($fx, $fy) | Out-Null
             Start-Sleep -Milliseconds 30
             [PcMcpWin32]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
-            Start-Sleep -Milliseconds 40
-            $steps = 10
-            for ($s = 1; $s -le $steps; $s++) {
-              $ix = [int][Math]::Round($req.from_x + ($req.x - $req.from_x) * ($s / [double]$steps))
-              $iy = [int][Math]::Round($req.from_y + ($req.y - $req.from_y) * ($s / [double]$steps))
-              [PcMcpWin32]::SetCursorPos($ix, $iy) | Out-Null
-              Start-Sleep -Milliseconds 12
+            try {
+              Start-Sleep -Milliseconds 40
+              $steps = 10
+              for ($s = 1; $s -le $steps; $s++) {
+                $ix = [int][Math]::Round($fx + ($tx - $fx) * ($s / [double]$steps))
+                $iy = [int][Math]::Round($fy + ($ty - $fy) * ($s / [double]$steps))
+                [PcMcpWin32]::SetCursorPos($ix, $iy) | Out-Null
+                Start-Sleep -Milliseconds 12
+              }
+            } finally {
+              [PcMcpWin32]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
             }
-            [PcMcpWin32]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
           }
           'scroll' {
-            $delta = if ($req.delta) { [int]$req.delta } else { -360 }
+            $delta = if ($null -ne $req.delta) { [int]$req.delta } else { -360 }
             [PcMcpWin32]::mouse_event(0x0800, 0, 0, $delta, [UIntPtr]::Zero)
           }
           default { throw "Unknown mouse action: $act" }
@@ -387,16 +510,26 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
           [PcMcpWin32]::SendUnicodeString([string]$req.text)
           $res = @{ action = 'type'; length = ([string]$req.text).Length }
         } elseif ($act -eq 'hotkey') {
-          $parts = ([string]$req.keys) -split '\+' | Where-Object { $_.Trim() -ne '' }
+          $parts = Split-HotkeyTokens ([string]$req.keys)
           $vks = @()
           foreach ($p in $parts) { $vks += (Resolve-Vk $p) }
-          foreach ($vk in $vks) {
-            [PcMcpWin32]::keybd_event($vk, 0, 0, [UIntPtr]::Zero)
-            Start-Sleep -Milliseconds 12
-          }
-          for ($i = $vks.Length - 1; $i -ge 0; $i--) {
-            [PcMcpWin32]::keybd_event($vks[$i], 0, 0x0002, [UIntPtr]::Zero)
-            Start-Sleep -Milliseconds 10
+          $pressed = New-Object System.Collections.Generic.List[byte]
+          try {
+            foreach ($vk in $vks) {
+              $scan = [byte]([PcMcpWin32]::MapVirtualKey([uint32]$vk, 0) -band 0xFF)
+              $flags = if ($ExtendedVks -contains [int]$vk) { [uint32]0x0001 } else { [uint32]0 }
+              [PcMcpWin32]::keybd_event($vk, $scan, $flags, [UIntPtr]::Zero)
+              $pressed.Add($vk)
+              Start-Sleep -Milliseconds 12
+            }
+          } finally {
+            for ($i = $pressed.Count - 1; $i -ge 0; $i--) {
+              $vkUp = $pressed[$i]
+              $scanUp = [byte]([PcMcpWin32]::MapVirtualKey([uint32]$vkUp, 0) -band 0xFF)
+              $flagsUp = if ($ExtendedVks -contains [int]$vkUp) { [uint32](0x0001 -bor 0x0002) } else { [uint32]0x0002 }
+              [PcMcpWin32]::keybd_event($vkUp, $scanUp, $flagsUp, [UIntPtr]::Zero)
+              Start-Sleep -Milliseconds 10
+            }
           }
           $res = @{ action = 'hotkey'; keys = [string]$req.keys }
         } else {
@@ -417,14 +550,18 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
           if (-not [System.Windows.Forms.Clipboard]::ContainsImage()) {
             $res = @{ has_image = $false }
           } else {
-            $img = [System.Windows.Forms.Clipboard]::GetImage()
-            $ms = New-Object System.IO.MemoryStream
-            $img.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
-            $w = $img.Width; $h = $img.Height
-            $img.Dispose()
-            $b64 = [Convert]::ToBase64String($ms.ToArray())
-            $ms.Dispose()
-            $res = @{ has_image = $true; width = $w; height = $h; base64 = $b64 }
+            $img = $null; $ms = $null
+            try {
+              $img = [System.Windows.Forms.Clipboard]::GetImage()
+              $ms = New-Object System.IO.MemoryStream
+              $img.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+              $w = $img.Width; $h = $img.Height
+              $b64 = [Convert]::ToBase64String($ms.ToArray())
+              $res = @{ has_image = $true; width = $w; height = $h; base64 = $b64 }
+            } finally {
+              if ($img) { $img.Dispose() }
+              if ($ms) { $ms.Dispose() }
+            }
           }
         } else {
           throw "Unknown clipboard action: $act"
@@ -436,11 +573,9 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
     }
 
     $out = @{ id = $reqId; ok = $true; result = $res } | ConvertTo-Json -Compress -Depth 8
-    [Console]::Out.WriteLine($out)
-    [Console]::Out.Flush()
+    $stdoutWriter.WriteLine($out)
   } catch {
     $errOut = @{ id = $reqId; ok = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress
-    [Console]::Out.WriteLine($errOut)
-    [Console]::Out.Flush()
+    $stdoutWriter.WriteLine($errOut)
   }
 }

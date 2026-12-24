@@ -1,22 +1,47 @@
 import { execFile, spawn, spawnSync } from 'node:child_process'
-import { createWriteStream, existsSync, mkdirSync, writeFileSync } from 'node:fs'
-import { chmod, mkdir, rm } from 'node:fs/promises'
+import { randomBytes } from 'node:crypto'
+import { createWriteStream, existsSync, mkdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmod, mkdir, open, rename, rm, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { Readable } from 'node:stream'
-import { pipeline } from 'node:stream/promises'
+import { createInterface } from 'node:readline'
 import { promisify } from 'node:util'
 import { normalizeHostname } from './contract.js'
 import { defaultDataDir } from './store.js'
 
 const execFileAsync = promisify(execFile)
-const QUICK_URL_RE = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i
+// Exclude https://api.trycloudflare.com (printed in cloudflared error logs when Quick Tunnel allocation fails!)
+const QUICK_URL_RE = /https:\/\/(?!api\.trycloudflare\.com\b)[a-z0-9]+(?:-[a-z0-9]+)+\.trycloudflare\.com/i
 const NGROK_URL_RE = /https:\/\/[a-z0-9.-]+\.ngrok(?:-free)?\.(?:app|dev|io|pizza)/i
 const LOGIN_URL_RE = /https:\/\/dash\.cloudflare\.com\/argotunnel[^\s"'<>]+/i
+const TAILSCALE_LOGIN_RE = /https:\/\/login\.tailscale\.com\/[^\s"'<>]+/i
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i
+
+const RECONNECT_DELAYS_MS = [2000, 5000, 12000, 25000]
+
+function isValidBinaryFile(filePath, minBytes = 1_000_000) {
+  if (!filePath || !existsSync(filePath)) return false
+  try {
+    const st = statSync(filePath)
+    return st.isFile() && st.size >= minBytes
+  } catch {
+    return false
+  }
+}
 
 export function certPemPath() {
   return join(homedir(), '.cloudflared', 'cert.pem')
+}
+
+function hasValidCertPem() {
+  const p = certPemPath()
+  if (!existsSync(p)) return false
+  try {
+    const st = statSync(p)
+    return st.isFile() && st.size > 64
+  } catch {
+    return false
+  }
 }
 
 export function ensureIsolatedCloudflaredConfig(dataDir = defaultDataDir()) {
@@ -27,13 +52,26 @@ export function ensureIsolatedCloudflaredConfig(dataDir = defaultDataDir()) {
   return cfgPath
 }
 
-export function detectCloudflared(configured = 'cloudflared', dataDir = defaultDataDir()) {
+export function detectCloudflared(configured = 'cloudflared', dataDir = defaultDataDir(), { allowSystemLookup = true } = {}) {
   const candidate = (configured || 'cloudflared').trim()
-  if (candidate !== 'cloudflared') {
-    return { installed: existsSync(candidate), path: candidate }
+  if (candidate !== 'cloudflared' && isValidBinaryFile(candidate, 500_000)) {
+    return { installed: true, path: candidate }
   }
   const managedBin = join(dataDir, 'bin', process.platform === 'win32' ? 'cloudflared.exe' : 'cloudflared')
-  if (existsSync(managedBin)) return { installed: true, path: managedBin }
+  if (isValidBinaryFile(managedBin, 2_000_000)) {
+    return { installed: true, path: managedBin }
+  }
+  // Self-heal truncated 0-byte residue left by an interrupted older version when not actively locked
+  if (existsSync(managedBin)) {
+    try {
+      const st = statSync(managedBin)
+      if (st.isFile() && st.size < 500_000) unlinkSync(managedBin)
+    } catch {}
+  }
+  if (!allowSystemLookup) {
+    return { installed: false, path: candidate }
+  }
+
   if (process.platform === 'win32') {
     const common = [
       join(process.env.ProgramFiles || 'C:\\Program Files', 'cloudflared', 'cloudflared.exe'),
@@ -41,32 +79,49 @@ export function detectCloudflared(configured = 'cloudflared', dataDir = defaultD
       join(process.env.LOCALAPPDATA || '', 'Microsoft', 'WinGet', 'Links', 'cloudflared.exe'),
     ]
     for (const file of common) {
-      if (file && existsSync(file)) return { installed: true, path: file }
+      if (file && isValidBinaryFile(file, 500_000)) return { installed: true, path: file }
+    }
+  } else {
+    for (const file of ['/opt/homebrew/bin/cloudflared', '/usr/local/bin/cloudflared', '/usr/bin/cloudflared']) {
+      if (isValidBinaryFile(file, 500_000)) return { installed: true, path: file }
     }
   }
+
   const probe = spawnSync(process.platform === 'win32' ? 'where' : 'which', ['cloudflared'], {
     windowsHide: true,
     encoding: 'utf8',
-    timeout: 3500,
+    timeout: 3000,
   })
   if (probe.status === 0 && probe.stdout) {
     const first = probe.stdout.trim().split(/\r?\n/)[0]?.trim()
-    if (first) return { installed: true, path: first }
+    if (first && isValidBinaryFile(first, 100_000)) return { installed: true, path: first }
   }
   return { installed: false, path: candidate }
 }
 
 export function detectNgrok(dataDir = defaultDataDir()) {
   const managedBin = join(dataDir, 'bin', process.platform === 'win32' ? 'ngrok.exe' : 'ngrok')
-  if (existsSync(managedBin)) return { installed: true, path: managedBin }
+  if (isValidBinaryFile(managedBin, 1_000_000)) return { installed: true, path: managedBin }
+  if (existsSync(managedBin)) {
+    try {
+      const st = statSync(managedBin)
+      if (st.isFile() && st.size < 500_000) unlinkSync(managedBin)
+    } catch {}
+  }
+
   if (process.platform === 'win32') {
     const wingetBin = join(process.env.LOCALAPPDATA || '', 'Microsoft', 'WinGet', 'Links', 'ngrok.exe')
     if (wingetBin && existsSync(wingetBin)) return { installed: true, path: wingetBin }
+  } else {
+    for (const file of ['/opt/homebrew/bin/ngrok', '/usr/local/bin/ngrok', '/usr/bin/ngrok']) {
+      if (isValidBinaryFile(file, 500_000)) return { installed: true, path: file }
+    }
   }
+
   const probe = spawnSync(process.platform === 'win32' ? 'where' : 'which', ['ngrok'], {
     windowsHide: true,
     encoding: 'utf8',
-    timeout: 3500,
+    timeout: 3000,
   })
   if (probe.status === 0 && probe.stdout) {
     const first = probe.stdout.trim().split(/\r?\n/)[0]?.trim()
@@ -85,14 +140,14 @@ export function detectTailscale() {
       if (existsSync(file)) return { installed: true, path: file }
     }
   } else {
-    for (const file of ['/usr/bin/tailscale', '/usr/sbin/tailscale', '/usr/local/bin/tailscale']) {
+    for (const file of ['/usr/bin/tailscale', '/usr/sbin/tailscale', '/usr/local/bin/tailscale', '/opt/homebrew/bin/tailscale', '/Applications/Tailscale.app/Contents/MacOS/Tailscale']) {
       if (existsSync(file)) return { installed: true, path: file }
     }
   }
   const probe = spawnSync(process.platform === 'win32' ? 'where' : 'which', ['tailscale'], {
     windowsHide: true,
     encoding: 'utf8',
-    timeout: 3500,
+    timeout: 3000,
   })
   if (probe.status === 0 && probe.stdout) {
     const first = probe.stdout.trim().split(/\r?\n/)[0]?.trim()
@@ -135,12 +190,18 @@ export function buildTunnelArgs(settings, isolatedConfigPath) {
   if (mode === 'quick') {
     return ['tunnel', ...cfgArgs, '--no-autoupdate', '--url', `http://127.0.0.1:${settings.port}`]
   }
-  const credFile = join(homedir(), '.cloudflared', `${settings.tunnelName}.json`)
   const args = ['tunnel', ...cfgArgs, '--no-autoupdate']
-  if (existsSync(credFile)) {
+  const rawName = String(settings.tunnelName || '').trim()
+  const looksLikeJwtToken = rawName.length > 64 && !rawName.includes('-') && /^[A-Za-z0-9+/=._]+$/.test(rawName)
+  if (settings.tunnelToken || looksLikeJwtToken) {
+    args.push('run', '--url', `http://127.0.0.1:${settings.port}`)
+    return args
+  }
+  const credFile = join(homedir(), '.cloudflared', `${rawName}.json`)
+  if (rawName && existsSync(credFile)) {
     args.push('--credentials-file', credFile)
   }
-  args.push('run', '--url', `http://127.0.0.1:${settings.port}`, settings.tunnelName)
+  args.push('run', '--url', `http://127.0.0.1:${settings.port}`, rawName)
   return args
 }
 
@@ -154,45 +215,447 @@ export function deriveTunnelNameFromHostname(hostname) {
   return `pcmcp-${slug || 'host'}`
 }
 
-export function createTunnelManager({ dataDir = defaultDataDir(), onUpdate } = {}) {
+async function atomicRenameWithRetry(src, dest) {
+  let lastErr = null
+  for (let i = 0; i < 6; i++) {
+    try {
+      await rename(src, dest)
+      return
+    } catch (err) {
+      lastErr = err
+      if (err && ['EPERM', 'EACCES', 'EBUSY'].includes(err.code) && i < 5) {
+        await new Promise(r => setTimeout(r, 120 * (i + 1)))
+        continue
+      }
+      throw err
+    }
+  }
+  if (lastErr) throw lastErr
+}
+
+function buildCloudflaredCandidateUrls(officialUrl) {
+  return [
+    officialUrl,
+    `https://gh-proxy.com/${officialUrl}`,
+    `https://gh-proxy.org/${officialUrl}`,
+    `https://hk.gh-proxy.org/${officialUrl}`,
+  ]
+}
+
+async function verifyDownloadedCloudflared(partPath, sourceUrl) {
+  const fh = await open(partPath, 'r')
+  const head = Buffer.alloc(4)
+  try {
+    await fh.read(head, 0, 4, 0)
+  } finally {
+    await fh.close()
+  }
+
+  if (process.platform === 'win32') {
+    if (head[0] !== 0x4D || head[1] !== 0x5A) {
+      throw new Error('下载的文件不是有效 Windows 可执行程序（可能被网络网关拦截）。')
+    }
+    const isMirror = !/^https:\/\/github\.com\//i.test(sourceUrl)
+    if (isMirror) {
+      // Cryptographically verify Cloudflare, Inc. Microsoft Authenticode signature on mirror downloads!
+      const { stdout } = await execFileAsync('powershell.exe', [
+        '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command',
+        `$s = Get-AuthenticodeSignature -LiteralPath '${partPath.replaceAll("'", "''")}'; if ($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -match 'Cloudflare') { 'VALID_CF' } else { "INVALID:$($s.Status)" }`,
+      ], { windowsHide: true, timeout: 30000 })
+      if (!String(stdout || '').includes('VALID_CF')) {
+        throw new Error(`镜像文件数字签名校验未通过 (${String(stdout || '').trim()})`)
+      }
+    }
+  } else {
+    await chmod(partPath, 0o755)
+    if (process.platform === 'linux' && (head[0] !== 0x7F || head[1] !== 0x45 || head[2] !== 0x4C || head[3] !== 0x46)) {
+      throw new Error('下载的文件不是有效 Linux ELF 可执行程序。')
+    }
+  }
+
+  const { stdout, stderr } = await execFileAsync(partPath, ['--version'], {
+    windowsHide: true,
+    timeout: 10000,
+  })
+  if (!/cloudflared\s+version/i.test(`${stdout}\n${stderr}`)) {
+    throw new Error('cloudflared 版本自检未通过。')
+  }
+}
+
+async function downloadFileWithWatchdog({
+  urls,
+  destPath,
+  minBytes = 1_000_000,
+  fetchImpl = fetch,
+  onProgress,
+  verifyPart,
+}) {
+  await mkdir(dirname(destPath), { recursive: true })
+  const errors = []
+
+  for (let idx = 0; idx < urls.length; idx++) {
+    const url = urls[idx]
+    const hasMoreMirrors = idx < urls.length - 1
+    const partExt = process.platform === 'win32' && destPath.toLowerCase().endsWith('.exe') ? '.part.exe' : '.part'
+    const partPath = `${destPath}.${process.pid}.${randomBytes(4).toString('hex')}${partExt}`
+    const ac = new AbortController()
+    let connectTimer = null
+    let stallTimer = null
+    let fileStream = null
+
+    const clearTimers = () => {
+      if (connectTimer) { clearTimeout(connectTimer); connectTimer = null }
+      if (stallTimer) { clearTimeout(stallTimer); stallTimer = null }
+    }
+
+    const armStallWatchdog = () => {
+      if (stallTimer) clearTimeout(stallTimer)
+      stallTimer = setTimeout(() => {
+        ac.abort(new Error('下载流响应停滞超时'))
+      }, hasMoreMirrors ? 9_000 : 16_000)
+    }
+
+    try {
+      onProgress?.(0)
+      connectTimer = setTimeout(() => {
+        ac.abort(new Error('连接下载源超时'))
+      }, hasMoreMirrors ? 6_500 : 15_000)
+
+      const res = await fetchImpl(url, {
+        signal: ac.signal,
+        redirect: 'follow',
+      })
+      clearTimeout(connectTimer)
+      connectTimer = null
+
+      if (!res.ok || !res.body) {
+        throw new Error(`HTTP ${res.status}`)
+      }
+
+      const totalBytes = Number(res.headers?.get?.('content-length') || 0)
+      let receivedBytes = 0
+      let lastProgressEmit = 0
+      const startedAt = Date.now()
+
+      fileStream = createWriteStream(partPath)
+      const streamErrPromise = new Promise((_, rej) => fileStream.once('error', rej))
+
+      armStallWatchdog()
+      const reader = res.body.getReader()
+      while (true) {
+        const { done, value } = await Promise.race([reader.read(), streamErrPromise])
+        if (done) break
+        armStallWatchdog()
+        if (value && value.byteLength > 0) {
+          receivedBytes += value.byteLength
+          const canContinue = fileStream.write(Buffer.from(value.buffer, value.byteOffset, value.byteLength))
+          if (!canContinue) {
+            await Promise.race([new Promise(r => fileStream.once('drain', r)), streamErrPromise])
+          }
+
+          // If direct GitHub is severely throttled (< 40 KB/s after 5s) and fast mirrors exist, switch immediately!
+          const elapsedSec = (Date.now() - startedAt) / 1000
+          if (hasMoreMirrors && elapsedSec >= 5 && (receivedBytes / elapsedSec) < 40 * 1024) {
+            throw new Error('直连下载速度过慢，自动切换加速源')
+          }
+
+          const now = Date.now()
+          if (now - lastProgressEmit >= 200) {
+            lastProgressEmit = now
+            const pct = totalBytes > 0
+              ? Math.min(99, Math.max(1, Math.round((receivedBytes / totalBytes) * 100)))
+              : Math.min(95, Math.round(receivedBytes / (600 * 1024)))
+            onProgress?.(pct)
+          }
+        }
+      }
+
+      clearTimers()
+      await new Promise((resClose, rejClose) => {
+        fileStream.end(err => (err ? rejClose(err) : resClose()))
+      })
+      fileStream = null
+
+      const st = await stat(partPath)
+      if (st.size < minBytes) {
+        throw new Error(`文件体积异常 (${st.size} bytes)`)
+      }
+
+      if (verifyPart) {
+        await verifyPart(partPath, url)
+      }
+
+      await atomicRenameWithRetry(partPath, destPath)
+      onProgress?.(100)
+      return { path: destPath, url, size: st.size }
+    } catch (err) {
+      clearTimers()
+      try { ac.abort() } catch {}
+      if (fileStream) {
+        try { fileStream.destroy() } catch {}
+      }
+      await rm(partPath, { force: true }).catch(() => {})
+      const reason = ac.signal.aborted && ac.signal.reason instanceof Error
+        ? ac.signal.reason.message
+        : (err instanceof Error ? err.message : String(err))
+      errors.push(reason)
+    }
+  }
+
+  throw new Error(errors[errors.length - 1] || '所有下载源均连接失败')
+}
+
+function killChildProcess(proc) {
+  if (!proc) return Promise.resolve()
+  return new Promise(resolveDone => {
+    if (proc.exitCode !== null || proc.signalCode !== null) {
+      resolveDone()
+      return
+    }
+    const timer = setTimeout(() => {
+      if (process.platform === 'win32' && proc.pid) {
+        const killer = spawn('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
+        killer.once('close', () => resolveDone())
+        killer.once('error', () => resolveDone())
+      } else {
+        try { proc.kill('SIGKILL') } catch {}
+        resolveDone()
+      }
+    }, 1200)
+    timer.unref?.()
+    proc.once('exit', () => {
+      clearTimeout(timer)
+      resolveDone()
+    })
+    try { proc.kill() } catch {
+      clearTimeout(timer)
+      resolveDone()
+    }
+  })
+}
+
+export function createTunnelManager({
+  dataDir = defaultDataDir(),
+  fetchImpl = fetch,
+  verifyCloudflaredPart = verifyDownloadedCloudflared,
+  minCloudflaredBytes = 10 * 1024 * 1024,
+  allowSystemLookup = true,
+  onUpdate,
+} = {}) {
+  const tsFlagPath = join(dataDir, 'tailscale-funnel.flag')
   let child = null
   let loginChild = null
+  let loginTimeoutTimer = null
+  let reconnectTimer = null
+  let reconnectAttempt = 0
+  let lastSyncedSettings = null
   let status = 'stopped'
   let lastError = ''
   let dynamicUrl = ''
   let activeKey = ''
   let activeMode = 'none'
-  let tailscaleFunnelActive = false
+  let tailscaleFunnelActive = existsSync(tsFlagPath)
   let configuredBin = 'cloudflared'
   let loginState = 'idle'
   let loginUrl = ''
   let loginError = ''
   let installing = false
+  let installProgress = 0
   let installingNgrok = false
+  let ngrokInstallProgress = 0
+  let disposed = false
+
+  // Cached environment probe state so snapshot() NEVER blocks the main thread with spawnSync!
+  let cachedCfInfo = { installed: false, path: 'cloudflared', checkedAt: 0 }
+  let cachedNgrokInfo = { installed: false, path: 'ngrok', checkedAt: 0 }
+  let cachedTsInfo = { installed: false, running: false, dnsName: '', url: '', checkedAt: 0 }
+  let envProbeInFlight = null
+
+  // Fast initial filesystem-only check (no spawnSync!)
+  const initManagedCf = join(dataDir, 'bin', process.platform === 'win32' ? 'cloudflared.exe' : 'cloudflared')
+  if (isValidBinaryFile(initManagedCf, 2_000_000)) {
+    cachedCfInfo = { installed: true, path: initManagedCf, checkedAt: Date.now() }
+  }
+  const initManagedNgrok = join(dataDir, 'bin', process.platform === 'win32' ? 'ngrok.exe' : 'ngrok')
+  if (isValidBinaryFile(initManagedNgrok, 1_000_000)) {
+    cachedNgrokInfo = { installed: true, path: initManagedNgrok, checkedAt: Date.now() }
+  }
 
   function emit() {
-    try { onUpdate?.(snapshot()) } catch {}
+    if (disposed) return
+    try { onUpdate?.() } catch {}
+  }
+
+  async function probeBinAsync(name) {
+    try {
+      const cmd = process.platform === 'win32' ? 'where.exe' : 'which'
+      const { stdout } = await execFileAsync(cmd, [name], { windowsHide: true, timeout: 3000 })
+      const first = String(stdout || '').trim().split(/\r?\n/)[0]?.trim()
+      return first || ''
+    } catch {
+      return ''
+    }
+  }
+
+  async function refreshEnvironmentAsync({ force = false } = {}) {
+    if (disposed) return
+    const now = Date.now()
+    if (!force && envProbeInFlight) return envProbeInFlight
+    if (!force && now - cachedCfInfo.checkedAt < 20_000 && now - cachedTsInfo.checkedAt < 15_000) {
+      return
+    }
+
+    envProbeInFlight = (async () => {
+      try {
+        // 1. cloudflared
+        let cf = { installed: false, path: configuredBin || 'cloudflared' }
+        const cand = (configuredBin || 'cloudflared').trim()
+        const managedCf = join(dataDir, 'bin', process.platform === 'win32' ? 'cloudflared.exe' : 'cloudflared')
+        if (cand !== 'cloudflared' && isValidBinaryFile(cand, 500_000)) {
+          cf = { installed: true, path: cand }
+        } else if (isValidBinaryFile(managedCf, 2_000_000)) {
+          cf = { installed: true, path: managedCf }
+        } else if (allowSystemLookup) {
+          const commonCf = process.platform === 'win32'
+            ? [
+                join(process.env.ProgramFiles || 'C:\\Program Files', 'cloudflared', 'cloudflared.exe'),
+                join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'cloudflared', 'cloudflared.exe'),
+                join(process.env.LOCALAPPDATA || '', 'Microsoft', 'WinGet', 'Links', 'cloudflared.exe'),
+              ]
+            : ['/opt/homebrew/bin/cloudflared', '/usr/local/bin/cloudflared', '/usr/bin/cloudflared']
+          const hit = commonCf.find(f => f && isValidBinaryFile(f, 500_000))
+          if (hit) {
+            cf = { installed: true, path: hit }
+          } else {
+            const viaPath = await probeBinAsync('cloudflared')
+            if (viaPath && isValidBinaryFile(viaPath, 100_000)) cf = { installed: true, path: viaPath }
+          }
+        }
+
+        // 2. ngrok
+        let ng = { installed: false, path: 'ngrok' }
+        const managedNg = join(dataDir, 'bin', process.platform === 'win32' ? 'ngrok.exe' : 'ngrok')
+        if (isValidBinaryFile(managedNg, 1_000_000)) {
+          ng = { installed: true, path: managedNg }
+        } else {
+          const commonNg = process.platform === 'win32'
+            ? [join(process.env.LOCALAPPDATA || '', 'Microsoft', 'WinGet', 'Links', 'ngrok.exe')]
+            : ['/opt/homebrew/bin/ngrok', '/usr/local/bin/ngrok', '/usr/bin/ngrok']
+          const hit = commonNg.find(f => f && existsSync(f))
+          if (hit) {
+            ng = { installed: true, path: hit }
+          } else {
+            const viaPath = await probeBinAsync('ngrok')
+            if (viaPath) ng = { installed: true, path: viaPath }
+          }
+        }
+
+        // 3. tailscale
+        let tsBin = ''
+        const commonTs = process.platform === 'win32'
+          ? [
+              join(process.env.ProgramFiles || 'C:\\Program Files', 'Tailscale', 'tailscale.exe'),
+              join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Tailscale', 'tailscale.exe'),
+            ]
+          : ['/usr/bin/tailscale', '/usr/sbin/tailscale', '/usr/local/bin/tailscale', '/opt/homebrew/bin/tailscale']
+        tsBin = commonTs.find(f => existsSync(f)) || (await probeBinAsync('tailscale'))
+
+        let ts = { installed: false, running: false, dnsName: '', url: '' }
+        if (tsBin) {
+          ts = { installed: true, path: tsBin, running: false, dnsName: '', url: '' }
+          try {
+            const { stdout } = await execFileAsync(tsBin, ['status', '--json'], { windowsHide: true, timeout: 3500 })
+            const parsed = JSON.parse(stdout || '{}')
+            const dnsName = String(parsed?.Self?.DNSName || '').replace(/\.$/, '')
+            const running = parsed?.BackendState === 'Running' && Boolean(dnsName)
+            ts = {
+              installed: true,
+              path: tsBin,
+              running,
+              backendState: String(parsed?.BackendState || ''),
+              dnsName,
+              url: dnsName ? `https://${dnsName}` : '',
+            }
+          } catch {}
+        }
+
+        const changed = cf.installed !== cachedCfInfo.installed
+          || cf.path !== cachedCfInfo.path
+          || ng.installed !== cachedNgrokInfo.installed
+          || ts.installed !== cachedTsInfo.installed
+          || ts.running !== cachedTsInfo.running
+          || ts.url !== cachedTsInfo.url
+
+        const tsNow = Date.now()
+        cachedCfInfo = { ...cf, checkedAt: tsNow }
+        cachedNgrokInfo = { ...ng, checkedAt: tsNow }
+        cachedTsInfo = { ...ts, checkedAt: tsNow }
+
+        if (changed) emit()
+      } finally {
+        envProbeInFlight = null
+      }
+    })()
+
+    return envProbeInFlight
+  }
+
+  // Trigger initial non-blocking probe
+  void refreshEnvironmentAsync({ force: true })
+
+  function clearReconnectTimer() {
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer)
+      reconnectTimer = null
+    }
+  }
+
+  function scheduleAutoReconnect() {
+    if (disposed || !lastSyncedSettings || !lastSyncedSettings.enabled) return
+    if (activeMode === 'none') return
+    clearReconnectTimer()
+    const delay = RECONNECT_DELAYS_MS[Math.min(reconnectAttempt, RECONNECT_DELAYS_MS.length - 1)]
+    reconnectAttempt += 1
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null
+      if (!disposed && lastSyncedSettings && lastSyncedSettings.enabled && activeMode !== 'none' && !child) {
+        void sync(lastSyncedSettings, { forceRestart: true, isAutoRetry: true })
+      }
+    }, delay)
+    reconnectTimer.unref?.()
   }
 
   function stopLogin() {
+    if (loginTimeoutTimer) {
+      clearTimeout(loginTimeoutTimer)
+      loginTimeoutTimer = null
+    }
     if (!loginChild) return
     const current = loginChild
     loginChild = null
     try { current.kill() } catch {}
   }
 
-  function stop() {
+  async function turnOffTailscaleFunnelAsync() {
+    if (!tailscaleFunnelActive && !existsSync(tsFlagPath)) return
+    tailscaleFunnelActive = false
+    await rm(tsFlagPath, { force: true }).catch(() => {})
+    const tsPath = cachedTsInfo.installed ? cachedTsInfo.path : detectTailscale().path
+    if (tsPath) {
+      await execFileAsync(tsPath, ['funnel', 'reset'], { windowsHide: true, timeout: 5000 }).catch(async () => {
+        await execFileAsync(tsPath, ['funnel', '--https=443', 'off'], { windowsHide: true, timeout: 5000 }).catch(() => {})
+      })
+    }
+  }
+
+  async function stop({ clearErr = true } = {}) {
+    clearReconnectTimer()
     activeKey = ''
     dynamicUrl = ''
-    if (tailscaleFunnelActive) {
-      tailscaleFunnelActive = false
-      const ts = detectTailscale()
-      if (ts.installed) {
-        try {
-          spawnSync(ts.path, ['funnel', '--https=443', 'off'], { windowsHide: true, timeout: 4000 })
-        } catch {}
-      }
-    }
+    if (clearErr) lastError = ''
+
+    await turnOffTailscaleFunnelAsync()
+
     if (!child) {
       status = 'stopped'
       emit()
@@ -201,20 +664,45 @@ export function createTunnelManager({ dataDir = defaultDataDir(), onUpdate } = {
     const current = child
     child = null
     status = 'stopped'
-    try { current.kill() } catch {}
+    await killChildProcess(current)
     emit()
   }
 
   function dispose() {
-    stop()
+    disposed = true
+    clearReconnectTimer()
     stopLogin()
+    activeKey = ''
+    dynamicUrl = ''
+    status = 'stopped'
+    if (tailscaleFunnelActive || existsSync(tsFlagPath)) {
+      tailscaleFunnelActive = false
+      try { unlinkSync(tsFlagPath) } catch {}
+      const tsPath = cachedTsInfo.installed ? cachedTsInfo.path : ''
+      if (tsPath) {
+        try {
+          const p = spawn(tsPath, ['funnel', 'reset'], { windowsHide: true, stdio: 'ignore', detached: true })
+          p.unref()
+        } catch {}
+      }
+    }
+    if (child) {
+      const current = child
+      child = null
+      if (process.platform === 'win32' && current.pid) {
+        try { spawnSync('taskkill', ['/PID', String(current.pid), '/T', '/F'], { windowsHide: true, timeout: 3000 }) } catch {}
+      } else {
+        try { current.kill('SIGKILL') } catch {}
+      }
+    }
   }
 
-  function startCloudflaredTunnel(settings, mode) {
-    const binInfo = detectCloudflared(configuredBin, dataDir)
+  async function startCloudflaredTunnel(settings, mode) {
+    await refreshEnvironmentAsync({ force: !cachedCfInfo.installed })
+    const binInfo = cachedCfInfo.installed ? cachedCfInfo : detectCloudflared(configuredBin, dataDir)
     if (!binInfo.installed) {
       status = 'error'
-      lastError = '未检测到 cloudflared，请点击「一键安装」。'
+      lastError = '未检测到 cloudflared，请点击「安装组件」或重新点「开启」自动下载。'
       emit()
       return
     }
@@ -225,43 +713,64 @@ export function createTunnelManager({ dataDir = defaultDataDir(), onUpdate } = {
     dynamicUrl = ''
     emit()
 
+    const rawName = String(settings.tunnelName || '').trim()
+    const looksLikeJwtToken = rawName.length > 64 && !rawName.includes('-') && /^[A-Za-z0-9+/=._]+$/.test(rawName)
+    const tokenValue = settings.tunnelToken || (looksLikeJwtToken ? rawName : '')
+    const childEnv = { ...process.env }
+    if (mode === 'named' && tokenValue) {
+      childEnv.TUNNEL_TOKEN = tokenValue
+    }
+
     const proc = spawn(binInfo.path, args, {
+      env: childEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     })
     child = proc
+    let wasRunning = false
+    let latestErrLine = ''
 
-    const onOutput = chunk => {
+    const handleLine = line => {
       if (child !== proc) return
-      const text = String(chunk)
+      const trimmed = line.trim()
+      if (!trimmed) return
       if (mode === 'quick' && !dynamicUrl) {
-        const match = text.match(QUICK_URL_RE)
+        const match = trimmed.match(QUICK_URL_RE)
         if (match) {
           dynamicUrl = match[0].replace(/\/+$/, '')
           status = 'running'
+          wasRunning = true
+          reconnectAttempt = 0
+          lastError = ''
           emit()
         }
       }
-      if (/Registered tunnel connection|Connection .* registered/i.test(text)) {
+      if (/Registered tunnel connection|Connection .* registered/i.test(trimmed)) {
         if (mode === 'named' || dynamicUrl) {
           status = 'running'
+          wasRunning = true
+          reconnectAttempt = 0
+          lastError = ''
           emit()
         }
       }
-      if (/ERR |error=/i.test(text) && status !== 'running') {
-        const line = text.trim().split(/\r?\n/).find(l => /ERR |error=/i.test(l))
-        if (line) {
-          lastError = line.slice(0, 220)
+      if (/ERR |error=/i.test(trimmed)) {
+        latestErrLine = trimmed.slice(0, 220)
+        // Do not overwrite running state with transient QUIC fallback warnings unless process exits!
+        if (status !== 'running' && !/Failed to dial a quic connection/i.test(trimmed)) {
+          lastError = latestErrLine
           emit()
         }
       }
     }
 
-    proc.stdout?.on('data', onOutput)
-    proc.stderr?.on('data', onOutput)
+    if (proc.stdout) createInterface({ input: proc.stdout, crlfDelay: Infinity }).on('line', handleLine)
+    if (proc.stderr) createInterface({ input: proc.stderr, crlfDelay: Infinity }).on('line', handleLine)
+
     proc.on('error', err => {
       if (child !== proc) return
       child = null
+      dynamicUrl = ''
       status = 'error'
       lastError = `启动 cloudflared 失败：${err.message}`
       emit()
@@ -269,19 +778,25 @@ export function createTunnelManager({ dataDir = defaultDataDir(), onUpdate } = {
     proc.on('exit', (code, sig) => {
       if (child !== proc) return
       child = null
+      dynamicUrl = ''
       if (status !== 'stopped') {
         status = 'error'
-        lastError = lastError || `cloudflared 已退出（code=${code ?? 'null'}, signal=${sig ?? 'null'}）`
+        lastError = latestErrLine || lastError || `cloudflared 已退出（code=${code ?? 'null'}, signal=${sig ?? 'null'}）`
         emit()
+        const fatalAuthErr = /Tunnel credentials file doesn't exist|Unauthorized|invalid tunnel token/i.test(lastError)
+        if (wasRunning || !fatalAuthErr) {
+          scheduleAutoReconnect()
+        }
       }
     })
   }
 
-  function startNgrokTunnel(settings) {
-    const binInfo = detectNgrok(dataDir)
+  async function startNgrokTunnel(settings) {
+    await refreshEnvironmentAsync({ force: !cachedNgrokInfo.installed })
+    const binInfo = cachedNgrokInfo.installed ? cachedNgrokInfo : detectNgrok(dataDir)
     if (!binInfo.installed) {
       status = 'error'
-      lastError = '未检测到 ngrok，请点击下方「一键自动下载安装」。'
+      lastError = '未检测到 ngrok，请点击「安装」或直接点「启用」自动下载。'
       emit()
       return
     }
@@ -303,7 +818,7 @@ export function createTunnelManager({ dataDir = defaultDataDir(), onUpdate } = {
 
     status = 'starting'
     lastError = ''
-    dynamicUrl = settings.ngrokDomain ? `https://${settings.ngrokDomain}` : ''
+    dynamicUrl = ''
     emit()
 
     const proc = spawn(binInfo.path, args, {
@@ -311,39 +826,62 @@ export function createTunnelManager({ dataDir = defaultDataDir(), onUpdate } = {
       windowsHide: true,
     })
     child = proc
+    let wasRunning = false
 
-    const onOutput = chunk => {
+    const handleLine = line => {
       if (child !== proc) return
-      const text = String(chunk)
-      for (const line of text.split(/\r?\n/)) {
-        if (!line.trim()) continue
-        const urlMatch = line.match(NGROK_URL_RE)
-        if (urlMatch) {
-          dynamicUrl = urlMatch[0].replace(/\/+$/, '')
-          status = 'running'
-          emit()
-        }
+      const trimmed = line.trim()
+      if (!trimmed) return
+
+      let parsedJson = false
+      if (trimmed.startsWith('{')) {
         try {
-          const obj = JSON.parse(line)
-          if (obj.url && String(obj.url).startsWith('https://')) {
+          const obj = JSON.parse(trimmed)
+          parsedJson = true
+          const isFatalLevel = obj.lvl === 'eror' || obj.lvl === 'crit'
+          if (isFatalLevel && obj.err && obj.err !== '<nil>') {
+            lastError = String(obj.err).slice(0, 240)
+            dynamicUrl = ''
+            status = 'error'
+            emit()
+            return
+          }
+          if (!isFatalLevel && obj.url && String(obj.url).startsWith('https://')) {
             dynamicUrl = String(obj.url).replace(/\/+$/, '')
             status = 'running'
-            emit()
-          }
-          if ((obj.lvl === 'eror' || obj.lvl === 'crit' || obj.err) && obj.err && obj.err !== '<nil>') {
-            lastError = String(obj.err).slice(0, 240)
-            status = 'error'
+            wasRunning = true
+            reconnectAttempt = 0
+            lastError = ''
             emit()
           }
         } catch {}
       }
+
+      if (!parsedJson) {
+        if (/ERROR:|ERR_NGROK_\d+|unknown flag|authentication failed/i.test(trimmed)) {
+          lastError = trimmed.slice(0, 240)
+          emit()
+        } else {
+          const urlMatch = trimmed.match(NGROK_URL_RE)
+          if (urlMatch) {
+            dynamicUrl = urlMatch[0].replace(/\/+$/, '')
+            status = 'running'
+            wasRunning = true
+            reconnectAttempt = 0
+            lastError = ''
+            emit()
+          }
+        }
+      }
     }
 
-    proc.stdout?.on('data', onOutput)
-    proc.stderr?.on('data', onOutput)
+    if (proc.stdout) createInterface({ input: proc.stdout, crlfDelay: Infinity }).on('line', handleLine)
+    if (proc.stderr) createInterface({ input: proc.stderr, crlfDelay: Infinity }).on('line', handleLine)
+
     proc.on('error', err => {
       if (child !== proc) return
       child = null
+      dynamicUrl = ''
       status = 'error'
       lastError = `启动 ngrok 失败：${err.message}`
       emit()
@@ -351,16 +889,22 @@ export function createTunnelManager({ dataDir = defaultDataDir(), onUpdate } = {
     proc.on('exit', code => {
       if (child !== proc) return
       child = null
+      dynamicUrl = ''
       if (status !== 'stopped') {
         status = 'error'
         lastError = lastError || `ngrok 已退出（code=${code ?? 'null'}）`
         emit()
+        const fatalAuth = /ERR_NGROK_105|ERR_NGROK_106|ERR_NGROK_107|authentication failed/i.test(lastError)
+        if (wasRunning && !fatalAuth) {
+          scheduleAutoReconnect()
+        }
       }
     })
   }
 
-  function startTailscaleFunnel(settings) {
-    const info = inspectTailscaleStatus()
+  async function startTailscaleFunnel(settings) {
+    await refreshEnvironmentAsync({ force: true })
+    const info = cachedTsInfo
     if (!info.installed) {
       status = 'error'
       lastError = '未安装 Tailscale 客户端，请先安装并登录 Tailscale。'
@@ -379,202 +923,343 @@ export function createTunnelManager({ dataDir = defaultDataDir(), onUpdate } = {
     dynamicUrl = ''
     emit()
 
-    // Try modern `tailscale funnel --bg --yes <port>` first, fallback to `tailscale funnel --bg <port>`
-    let res = spawnSync(info.path, ['funnel', '--bg', '--yes', String(settings.port)], {
-      windowsHide: true,
-      encoding: 'utf8',
-      timeout: 12000,
+    const runTsFunnel = flagArgs => new Promise(resolveOut => {
+      const proc = spawn(info.path, flagArgs, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+      let combined = ''
+      let settled = false
+      const done = result => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolveOut(result)
+      }
+      const timer = setTimeout(() => {
+        try { proc.kill() } catch {}
+        done({ ok: false, output: combined || '执行超时，请检查 Tailscale 控制台是否已开启 Funnel 权限。' })
+      }, 12_000)
+
+      const onChunk = chunk => {
+        combined += String(chunk)
+        const loginMatch = combined.match(TAILSCALE_LOGIN_RE)
+        if (loginMatch) {
+          try { proc.kill() } catch {}
+          done({ ok: false, output: `请先在浏览器打开启用 Funnel：${loginMatch[0]}` })
+        }
+      }
+      proc.stdout?.on('data', onChunk)
+      proc.stderr?.on('data', onChunk)
+      proc.on('error', err => done({ ok: false, output: err.message }))
+      proc.on('close', code => done({ ok: code === 0, output: combined.trim() }))
     })
-    if (res.status !== 0 && /unknown flag: --yes/i.test(`${res.stdout}\n${res.stderr}`)) {
-      res = spawnSync(info.path, ['funnel', '--bg', String(settings.port)], {
-        windowsHide: true,
-        encoding: 'utf8',
-        timeout: 12000,
-      })
+
+    let res = await runTsFunnel(['funnel', '--bg', '--yes', String(settings.port)])
+    if (!res.ok && /unknown flag: --yes/i.test(res.output)) {
+      res = await runTsFunnel(['funnel', '--bg', String(settings.port)])
     }
 
-    if (res.status !== 0) {
-      const msg = `${res.stderr || ''}\n${res.stdout || ''}`.trim()
+    if (!res.ok) {
       status = 'error'
-      lastError = msg
-        ? `开启 Tailscale Funnel 失败：${msg.slice(0, 220)}`
+      lastError = res.output
+        ? `开启 Tailscale Funnel 失败：${res.output.slice(0, 220)}`
         : '开启 Tailscale Funnel 失败，请确认已在 Tailscale 控制台启用 HTTPS 与 Funnel。'
       emit()
       return
     }
 
     tailscaleFunnelActive = true
+    try { writeFileSync(tsFlagPath, `${settings.port}\n`, 'utf8') } catch {}
     dynamicUrl = info.url
     status = 'running'
     lastError = ''
     emit()
   }
 
-  function sync(settings, { forceRestart = false } = {}) {
-    if (!settings.enabled) {
-      stop()
-      return
-    }
-    configuredBin = settings.tunnelBin || 'cloudflared'
-    const mode = settings.tunnelMode || 'none'
-    activeMode = mode
+  let syncChain = Promise.resolve()
 
-    if (mode === 'none' || (mode === 'named' && !settings.tunnelName)) {
-      stop()
-      lastError = ''
-      return
-    }
+  function sync(settings, { forceRestart = false, isAutoRetry = false } = {}) {
+    lastSyncedSettings = { ...settings }
+    if (!isAutoRetry) reconnectAttempt = 0
 
-    const key = [
-      mode,
-      settings.port,
-      mode === 'named' ? `${configuredBin}|${settings.tunnelName}` : '',
-      mode === 'quick' ? configuredBin : '',
-      mode === 'ngrok' ? `${settings.ngrokAuthToken}|${settings.ngrokDomain}` : '',
-    ].join('|')
-
-    if (!forceRestart && activeKey === key && (child || tailscaleFunnelActive) && status !== 'error') {
-      return
-    }
-
-    stop()
-    activeKey = key
-
-    try {
-      if (mode === 'quick' || mode === 'named') {
-        startCloudflaredTunnel(settings, mode)
-      } else if (mode === 'ngrok') {
-        startNgrokTunnel(settings)
-      } else if (mode === 'tailscale') {
-        startTailscaleFunnel(settings)
+    syncChain = syncChain.then(async () => {
+      if (disposed) return
+      configuredBin = settings.tunnelBin || 'cloudflared'
+      if (!settings.enabled) {
+        await stop({ clearErr: true })
+        return
       }
-    } catch (error) {
-      status = 'error'
-      lastError = error instanceof Error ? error.message : String(error)
-      emit()
-    }
+      const mode = settings.tunnelMode || 'none'
+      activeMode = mode
+
+      if (mode === 'none' || (mode === 'named' && !settings.tunnelName && !settings.tunnelToken)) {
+        await stop({ clearErr: true })
+        return
+      }
+
+      const key = [
+        mode,
+        settings.port,
+        mode === 'named' ? `${configuredBin}|${settings.tunnelName}|${settings.tunnelToken || ''}` : '',
+        mode === 'quick' ? configuredBin : '',
+        mode === 'ngrok' ? `${settings.ngrokAuthToken}|${settings.ngrokDomain}` : '',
+      ].join('|')
+
+      if (!forceRestart && activeKey === key && (child || tailscaleFunnelActive) && status !== 'error') {
+        return
+      }
+
+      await stop({ clearErr: true })
+      if (disposed) return
+      activeKey = key
+
+      try {
+        if (mode === 'quick' || mode === 'named') {
+          await startCloudflaredTunnel(settings, mode)
+        } else if (mode === 'ngrok') {
+          await startNgrokTunnel(settings)
+        } else if (mode === 'tailscale') {
+          await startTailscaleFunnel(settings)
+        }
+      } catch (error) {
+        status = 'error'
+        lastError = error instanceof Error ? error.message : String(error)
+        emit()
+      }
+    }).catch(() => {})
+
+    return syncChain
   }
 
   async function installCloudflared() {
-    const existing = detectCloudflared(configuredBin, dataDir)
-    if (existing.installed) return existing
+    const existing = detectCloudflared(configuredBin, dataDir, { allowSystemLookup })
+    if (existing.installed) {
+      cachedCfInfo = { ...existing, checkedAt: Date.now() }
+      return existing
+    }
     if (installing) throw new Error('正在安装 cloudflared，请稍候…')
     installing = true
+    installProgress = 0
+    lastError = ''
     emit()
     try {
       if (process.platform === 'win32') {
         const dest = join(dataDir, 'bin', 'cloudflared.exe')
-        await mkdir(dirname(dest), { recursive: true })
-        const downloadUrl = process.arch === 'arm64'
-          ? 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-arm64.exe'
+        // Note: cloudflare/cloudflared publishes amd64 & 386 for Windows (Windows 11 ARM64 runs amd64 natively via emulation).
+        const officialUrl = process.arch === 'ia32'
+          ? 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-386.exe'
           : 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe'
-        const res = await fetch(downloadUrl)
-        if (!res.ok || !res.body) throw new Error(`下载 cloudflared 失败 (HTTP ${res.status})`)
-        await pipeline(Readable.fromWeb(res.body), createWriteStream(dest))
-        return { installed: true, path: dest }
+        try {
+          await downloadFileWithWatchdog({
+            urls: buildCloudflaredCandidateUrls(officialUrl),
+            destPath: dest,
+            minBytes: minCloudflaredBytes,
+            fetchImpl,
+            onProgress: pct => {
+              installProgress = pct
+              emit()
+            },
+            verifyPart: verifyCloudflaredPart,
+          })
+          cachedCfInfo = { installed: true, path: dest, checkedAt: Date.now() }
+          return { installed: true, path: dest }
+        } catch (dlErr) {
+          // Final fallback to winget if available on Windows
+          try {
+            await execFileAsync('winget.exe', [
+              'install', '--id', 'Cloudflare.cloudflared', '-e',
+              '--accept-source-agreements', '--accept-package-agreements', '--silent',
+            ], { windowsHide: true, timeout: 120_000 })
+            const afterWinget = detectCloudflared('cloudflared', dataDir)
+            if (afterWinget.installed) {
+              cachedCfInfo = { ...afterWinget, checkedAt: Date.now() }
+              return afterWinget
+            }
+          } catch {}
+          throw new Error(`下载 cloudflared 失败：${dlErr instanceof Error ? dlErr.message : String(dlErr)}`)
+        }
       }
+
       if (process.platform === 'linux') {
         const dest = join(dataDir, 'bin', 'cloudflared')
-        await mkdir(dirname(dest), { recursive: true })
-        const downloadUrl = process.arch === 'arm64'
-          ? 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64'
-          : 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64'
-        const res = await fetch(downloadUrl)
-        if (!res.ok || !res.body) throw new Error(`下载 cloudflared 失败 (HTTP ${res.status})`)
-        await pipeline(Readable.fromWeb(res.body), createWriteStream(dest))
-        await chmod(dest, 0o755)
+        const archSuffix = process.arch === 'arm64' ? 'arm64' : (process.arch === 'arm' ? 'arm' : 'amd64')
+        const officialUrl = `https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${archSuffix}`
+        await downloadFileWithWatchdog({
+          urls: buildCloudflaredCandidateUrls(officialUrl),
+          destPath: dest,
+          minBytes: minCloudflaredBytes,
+          fetchImpl,
+          onProgress: pct => {
+            installProgress = pct
+            emit()
+          },
+          verifyPart: verifyCloudflaredPart,
+        })
+        cachedCfInfo = { installed: true, path: dest, checkedAt: Date.now() }
         return { installed: true, path: dest }
       }
-      await execFileAsync('brew', ['install', 'cloudflared'], { timeout: 180000 })
+
+      await execFileAsync('brew', ['install', 'cloudflared'], { timeout: 180_000 })
       const after = detectCloudflared('cloudflared', dataDir)
       if (!after.installed) throw new Error('未检测到 cloudflared，请手动安装。')
+      cachedCfInfo = { ...after, checkedAt: Date.now() }
       return after
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err)
+      throw err
     } finally {
       installing = false
+      installProgress = 0
       emit()
     }
   }
 
   async function installNgrok() {
     const existing = detectNgrok(dataDir)
-    if (existing.installed) return existing
+    if (existing.installed) {
+      cachedNgrokInfo = { ...existing, checkedAt: Date.now() }
+      return existing
+    }
     if (installingNgrok) throw new Error('正在下载安装 ngrok，请稍候…')
     installingNgrok = true
+    ngrokInstallProgress = 0
+    lastError = ''
     emit()
+
+    const binDir = join(dataDir, 'bin')
+    const extractDir = join(binDir, `.ngrok-extract-${process.pid}-${randomBytes(3).toString('hex')}`)
+    let tempArchive = ''
+
     try {
-      const binDir = join(dataDir, 'bin')
-      await mkdir(binDir, { recursive: true })
+      await mkdir(extractDir, { recursive: true })
       if (process.platform === 'win32') {
-        const zipPath = join(binDir, 'ngrok.zip')
+        tempArchive = join(binDir, `ngrok-${process.pid}.tmp.zip`)
         const exePath = join(binDir, 'ngrok.exe')
         const downloadUrl = process.arch === 'arm64'
           ? 'https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-windows-arm64.zip'
           : 'https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-windows-amd64.zip'
-        const res = await fetch(downloadUrl)
-        if (!res.ok || !res.body) throw new Error(`下载 ngrok 失败 (HTTP ${res.status})`)
-        await pipeline(Readable.fromWeb(res.body), createWriteStream(zipPath))
-        await execFileAsync('powershell.exe', [
-          '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
-          `Expand-Archive -LiteralPath '${zipPath.replaceAll("'", "''")}' -DestinationPath '${binDir.replaceAll("'", "''")}' -Force`,
-        ], { windowsHide: true, timeout: 30000 })
-        await rm(zipPath, { force: true }).catch(() => {})
-        if (!existsSync(exePath)) throw new Error('解压 ngrok.exe 失败。')
+        await downloadFileWithWatchdog({
+          urls: [downloadUrl],
+          destPath: tempArchive,
+          minBytes: 2 * 1024 * 1024,
+          fetchImpl,
+          onProgress: pct => {
+            ngrokInstallProgress = pct
+            emit()
+          },
+        })
+        const sysTar = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe')
+        if (existsSync(sysTar)) {
+          await execFileAsync(sysTar, ['-xf', tempArchive, '-C', extractDir], { windowsHide: true, timeout: 45_000 })
+        } else {
+          await execFileAsync('powershell.exe', [
+            '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
+            `Expand-Archive -LiteralPath '${tempArchive.replaceAll("'", "''")}' -DestinationPath '${extractDir.replaceAll("'", "''")}' -Force`,
+          ], { windowsHide: true, timeout: 60_000 })
+        }
+        const unpackedExe = join(extractDir, 'ngrok.exe')
+        if (!isValidBinaryFile(unpackedExe, 1_000_000)) throw new Error('解压 ngrok.exe 失败。')
+        await atomicRenameWithRetry(unpackedExe, exePath)
+        cachedNgrokInfo = { installed: true, path: exePath, checkedAt: Date.now() }
         return { installed: true, path: exePath }
       }
-      if (process.platform === 'linux') {
-        const tgzPath = join(binDir, 'ngrok.tgz')
+
+      if (process.platform === 'linux' || process.platform === 'darwin') {
+        const isMac = process.platform === 'darwin'
+        tempArchive = join(binDir, isMac ? `ngrok-${process.pid}.tmp.zip` : `ngrok-${process.pid}.tmp.tgz`)
         const binPath = join(binDir, 'ngrok')
-        const downloadUrl = process.arch === 'arm64'
-          ? 'https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-arm64.tgz'
-          : 'https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-amd64.tgz'
-        const res = await fetch(downloadUrl)
-        if (!res.ok || !res.body) throw new Error(`下载 ngrok 失败 (HTTP ${res.status})`)
-        await pipeline(Readable.fromWeb(res.body), createWriteStream(tgzPath))
-        await execFileAsync('tar', ['-xzf', tgzPath, '-C', binDir], { timeout: 30000 })
-        await rm(tgzPath, { force: true }).catch(() => {})
-        await chmod(binPath, 0o755)
-        if (!existsSync(binPath)) throw new Error('解压 ngrok 失败。')
+        const arch = process.arch === 'arm64' ? 'arm64' : 'amd64'
+        const downloadUrl = isMac
+          ? `https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-darwin-${arch}.zip`
+          : `https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-${arch}.tgz`
+        await downloadFileWithWatchdog({
+          urls: [downloadUrl],
+          destPath: tempArchive,
+          minBytes: 2 * 1024 * 1024,
+          fetchImpl,
+          onProgress: pct => {
+            ngrokInstallProgress = pct
+            emit()
+          },
+        })
+        await execFileAsync(isMac ? 'unzip' : 'tar', isMac ? ['-o', tempArchive, '-d', extractDir] : ['-xzf', tempArchive, '-C', extractDir], { timeout: 45_000 })
+        const unpackedBin = join(extractDir, 'ngrok')
+        await chmod(unpackedBin, 0o755)
+        if (!isValidBinaryFile(unpackedBin, 1_000_000)) throw new Error('解压 ngrok 失败。')
+        await atomicRenameWithRetry(unpackedBin, binPath)
+        cachedNgrokInfo = { installed: true, path: binPath, checkedAt: Date.now() }
         return { installed: true, path: binPath }
       }
+
       throw new Error('请使用包管理器安装 ngrok（如 brew install ngrok）。')
+    } catch (err) {
+      lastError = `安装 ngrok 失败：${err instanceof Error ? err.message : String(err)}`
+      throw err
     } finally {
+      if (tempArchive) await rm(tempArchive, { force: true }).catch(() => {})
+      await rm(extractDir, { recursive: true, force: true }).catch(() => {})
       installingNgrok = false
+      ngrokInstallProgress = 0
       emit()
     }
   }
 
-  async function startCloudflareLogin() {
-    if (existsSync(certPemPath())) {
+  async function startCloudflareLogin({ force = false, suppressAutoBrowser = false } = {}) {
+    if (force && existsSync(certPemPath())) {
+      await rm(certPemPath(), { force: true }).catch(() => {})
+    }
+    if (!force && hasValidCertPem()) {
       loginState = 'authenticated'
       loginError = ''
       emit()
       return { authenticated: true, loginUrl: '' }
     }
-    const binInfo = detectCloudflared(configuredBin, dataDir)
-    if (!binInfo.installed) throw new Error('请先点击一键安装 cloudflared。')
+    await refreshEnvironmentAsync({ force: !cachedCfInfo.installed })
+    const binInfo = cachedCfInfo.installed ? cachedCfInfo : detectCloudflared(configuredBin, dataDir)
+    if (!binInfo.installed) throw new Error('请先安装 cloudflared 组件。')
     stopLogin()
     loginState = 'waiting'
     loginUrl = ''
     loginError = ''
     emit()
 
-    return new Promise((resolve, reject) => {
+    return new Promise((resolvePromise, rejectPromise) => {
       let settled = false
+      let stderrBuf = ''
+      const childEnv = { ...process.env }
+      if (suppressAutoBrowser) {
+        childEnv.BROWSER = 'echo'
+      }
+
       const proc = spawn(binInfo.path, ['tunnel', 'login'], {
+        env: childEnv,
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
       })
       loginChild = proc
 
+      // Clean up abandoned login process after 5 minutes
+      loginTimeoutTimer = setTimeout(() => {
+        if (loginChild === proc) {
+          stopLogin()
+          if (!hasValidCertPem()) {
+            loginState = 'error'
+            loginError = '浏览器授权等待超时，请重新点击登录授权。'
+            emit()
+          }
+        }
+      }, 300_000)
+      loginTimeoutTimer.unref?.()
+
       const timer = setTimeout(() => {
         if (!settled) {
           settled = true
-          resolve({ authenticated: existsSync(certPemPath()), loginUrl })
+          resolvePromise({ authenticated: hasValidCertPem(), loginUrl })
         }
       }, 8000)
 
       const onData = chunk => {
+        if (loginChild !== proc) return
         const text = String(chunk)
+        stderrBuf = (stderrBuf + text).slice(-1200)
         const match = text.match(LOGIN_URL_RE)
         if (match && !loginUrl) {
           loginUrl = match[0]
@@ -582,13 +1267,14 @@ export function createTunnelManager({ dataDir = defaultDataDir(), onUpdate } = {
           if (!settled) {
             settled = true
             clearTimeout(timer)
-            resolve({ authenticated: false, loginUrl })
+            resolvePromise({ authenticated: false, loginUrl })
           }
         }
       }
       proc.stdout?.on('data', onData)
       proc.stderr?.on('data', onData)
       proc.on('error', err => {
+        if (loginChild !== proc) return
         loginChild = null
         loginState = 'error'
         loginError = err.message
@@ -596,14 +1282,23 @@ export function createTunnelManager({ dataDir = defaultDataDir(), onUpdate } = {
         if (!settled) {
           settled = true
           clearTimeout(timer)
-          reject(err)
+          rejectPromise(err)
         }
       })
-      proc.on('exit', () => {
+      proc.on('exit', code => {
         if (loginChild === proc) loginChild = null
-        if (existsSync(certPemPath())) {
+        if (loginTimeoutTimer) {
+          clearTimeout(loginTimeoutTimer)
+          loginTimeoutTimer = null
+        }
+        if (hasValidCertPem()) {
           loginState = 'authenticated'
+          loginUrl = ''
           loginError = ''
+        } else if (code !== 0 && code !== null) {
+          loginState = 'error'
+          const errLine = stderrBuf.trim().split(/\r?\n/).pop() || ''
+          loginError = errLine ? `授权未完成：${errLine.slice(0, 180)}` : 'Cloudflare 登录授权未完成。'
         } else if (loginState === 'waiting') {
           loginState = 'idle'
         }
@@ -611,7 +1306,7 @@ export function createTunnelManager({ dataDir = defaultDataDir(), onUpdate } = {
         if (!settled) {
           settled = true
           clearTimeout(timer)
-          resolve({ authenticated: existsSync(certPemPath()), loginUrl })
+          resolvePromise({ authenticated: hasValidCertPem(), loginUrl })
         }
       })
     })
@@ -625,10 +1320,11 @@ export function createTunnelManager({ dataDir = defaultDataDir(), onUpdate } = {
     }
     const binInfo = detectCloudflared(configuredBin, dataDir)
     if (!binInfo.installed) throw new Error('请先安装 cloudflared。')
-    if (!existsSync(certPemPath())) throw new Error('请先完成 Cloudflare 登录授权。')
+    if (!hasValidCertPem()) throw new Error('请先完成 Cloudflare 登录授权。')
 
     const isolatedCfg = ensureIsolatedCloudflaredConfig(dataDir)
     let tunnelId = ''
+    let tunnelToken = ''
     try {
       const { stdout, stderr } = await execFileAsync(binInfo.path, ['tunnel', '--config', isolatedCfg, 'create', cleanName], {
         windowsHide: true,
@@ -647,7 +1343,17 @@ export function createTunnelManager({ dataDir = defaultDataDir(), onUpdate } = {
       })
       const list = JSON.parse(stdout || '[]')
       const found = Array.isArray(list) ? list.find(t => t?.name === cleanName && !t?.deleted_at) : null
-      if (found?.id) tunnelId = found.id
+      if (found?.id) {
+        tunnelId = found.id
+        const localCred = join(homedir(), '.cloudflared', `${tunnelId}.json`)
+        if (!existsSync(localCred)) {
+          const { stdout: tokOut } = await execFileAsync(binInfo.path, ['tunnel', '--config', isolatedCfg, 'token', tunnelId], {
+            windowsHide: true,
+            timeout: 20000,
+          })
+          tunnelToken = String(tokOut || '').trim()
+        }
+      }
     }
 
     const targetRef = tunnelId || cleanName
@@ -658,19 +1364,25 @@ export function createTunnelManager({ dataDir = defaultDataDir(), onUpdate } = {
 
     return {
       tunnelRef: targetRef,
+      tunnelToken,
       tunnelName: cleanName,
       publicUrl: `https://${cleanHost}`,
       hostname: cleanHost,
     }
   }
 
+  function getDynamicUrl() {
+    return status === 'running' ? dynamicUrl : ''
+  }
+
   function snapshot() {
-    const cfInfo = detectCloudflared(configuredBin, dataDir)
-    const ngrokInfo = detectNgrok(dataDir)
-    const tsInfo = inspectTailscaleStatus()
-    const authenticated = existsSync(certPemPath())
+    // Opportunistically refresh async cache in background if TTL expired — zero blocking!
+    void refreshEnvironmentAsync()
+
+    const authenticated = hasValidCertPem()
     if (authenticated && loginState !== 'authenticated') {
       loginState = 'authenticated'
+      loginUrl = ''
     }
     return {
       status,
@@ -679,16 +1391,18 @@ export function createTunnelManager({ dataDir = defaultDataDir(), onUpdate } = {
       dynamicUrl,
       quickUrl: activeMode === 'quick' ? dynamicUrl : '',
       installing,
+      installProgress,
       installingNgrok,
-      binaryInstalled: cfInfo.installed,
-      binaryPath: cfInfo.path,
+      ngrokInstallProgress,
+      binaryInstalled: cachedCfInfo.installed,
+      binaryPath: cachedCfInfo.path,
       authenticated,
       loginState: authenticated ? 'authenticated' : loginState,
       loginUrl,
       loginError,
-      ngrokInstalled: ngrokInfo.installed,
-      ngrokPath: ngrokInfo.path,
-      tailscale: tsInfo,
+      ngrokInstalled: cachedNgrokInfo.installed,
+      ngrokPath: cachedNgrokInfo.path,
+      tailscale: cachedTsInfo,
     }
   }
 
@@ -700,6 +1414,8 @@ export function createTunnelManager({ dataDir = defaultDataDir(), onUpdate } = {
     installNgrok,
     startCloudflareLogin,
     setupNamedTunnel,
+    getDynamicUrl,
+    refreshEnvironmentAsync,
     snapshot,
   }
 }

@@ -42,7 +42,7 @@
 
     <div id="toast" class="toast" hidden></div>
 
-    <!-- MAIN VIEW (Zero scrollbar, zero verbose copy) -->
+    <!-- MAIN VIEW -->
     <main id="viewMain" class="view">
       <!-- Hero Card: Endpoint + Name + Key -->
       <section class="surface hero-card">
@@ -102,30 +102,40 @@
         <div id="tab-quick" class="tab-pane" hidden>
           <div class="pane-row">
             <span id="quickStateHint" class="muted">免配置随机域名</span>
-            <button id="activateQuickBtn" class="btn solid sm">开启</button>
+            <div class="row-gap">
+              <button id="quickInstallBtn" class="btn ghost sm" hidden>安装组件</button>
+              <button id="activateQuickBtn" class="btn solid sm">开启</button>
+            </div>
           </div>
         </div>
 
         <!-- Tab: Cloudflare Named -->
-        <div id="tab-named" class="tab-pane" hidden>
+        <div id="tab-named" class="tab-pane pane-col" hidden>
           <div id="cfSetupBar" class="pane-row" hidden>
             <span id="cfSetupHint" class="muted">需完成前置授权</span>
             <div class="row-gap">
               <button id="installCfBtn" class="btn ghost sm" hidden>安装组件</button>
+              <button id="openCfLoginUrlBtn" class="btn ghost sm" hidden>打开授权页 ↗</button>
               <button id="loginCfBtn" class="btn solid sm" hidden>登录授权</button>
             </div>
           </div>
 
-          <div id="cfOneClickBox" class="input-action">
-            <input id="oneClickHostname" type="text" placeholder="子域名，如 pc.example.com">
-            <button id="oneClickNamedBtn" class="btn solid sm">一键绑定</button>
-            <button id="toggleManualNamedBtn" class="btn ghost sm" title="使用已有 Tunnel ID">手动</button>
+          <div id="cfOneClickBox" class="pane-col">
+            <div class="input-action">
+              <input id="oneClickHostname" type="text" placeholder="子域名，如 pc.example.com">
+              <button id="oneClickNamedBtn" class="btn solid sm">一键绑定</button>
+              <button id="toggleManualNamedBtn" class="btn ghost sm" title="使用已有 Tunnel ID 或 Token">手动</button>
+            </div>
+            <div id="cfAuthedBar" class="pane-row" hidden>
+              <span class="muted">已授权 Cloudflare</span>
+              <button id="reloginCfBtn" type="button" class="text-btn">切换账号/域名</button>
+            </div>
           </div>
 
           <div id="cfManualBox" class="pane-col" hidden>
             <div class="row-gap">
               <input id="publicUrl" class="flex-1" type="text" placeholder="https://pc.example.com">
-              <input id="tunnelName" class="w-110" type="text" placeholder="Tunnel ID">
+              <input id="tunnelName" class="w-110" type="text" placeholder="Tunnel ID / Token">
             </div>
             <div class="pane-row">
               <button id="backOneClickBtn" class="text-btn">返回一键绑定</button>
@@ -203,20 +213,22 @@
             <input id="portInput" type="number" min="1024" max="65535">
           </div>
           <div class="field flex-1">
-            <label for="endpointPath">路径</label>
-            <input id="endpointPath" type="text" placeholder="/mcp">
+            <label for="endpointPath">路径后缀</label>
+            <input id="endpointPath" class="mono" type="text" placeholder="/mcp">
           </div>
         </div>
 
         <div class="field">
-          <label for="customInstructions">附加机器说明</label>
-          <input id="customInstructions" type="text" placeholder="选填，如：项目在 D:\workspace">
+          <label for="customInstructions">附加 AI 提示（选填）</label>
+          <input id="customInstructions" type="text" placeholder="例如：工作目录在 D:\Projects">
         </div>
 
         <div class="field">
-          <label for="externalMcpsInput">外部 MCP（每行：名称 = 命令 参数）</label>
+          <label for="externalMcpsInput">聚合外部 MCP（名称 = 命令）</label>
           <textarea id="externalMcpsInput" rows="2" placeholder="playwright = npx @playwright/mcp@latest"></textarea>
         </div>
+
+        <div id="settingsError" class="err-line" hidden></div>
 
         <div class="pane-row">
           <span id="tokenCountText" class="muted">已授权设备：0</span>
@@ -236,7 +248,7 @@
       </section>
     </main>
 
-    <!-- GUIDE DETAIL VIEW (Clean reference for free 1-click & permanent tunnel options) -->
+    <!-- GUIDE DETAIL VIEW -->
     <main id="viewGuide" class="view guide-view" hidden>
       <div class="settings-head">
         <button id="backFromGuideBtn" type="button" class="text-btn">← 返回</button>
@@ -249,7 +261,7 @@
             <span class="guide-name">临时</span>
             <span class="guide-tag">零门槛 · 重启换地址</span>
           </div>
-          <p class="guide-desc">免账号、免域名，点「开启」即得公网 HTTPS 地址。适合临时使用；软件或电脑重启后地址会重新随机分配。</p>
+          <p class="guide-desc">免账号、免域名，点「开启」自动下载组件并分配公网 HTTPS 地址。适合临时使用；软件或电脑重启后地址会重新随机分配。</p>
         </div>
 
         <div class="divider"></div>
@@ -259,7 +271,7 @@
             <span class="guide-name">ngrok</span>
             <span class="guide-tag free">免买域名 · 免费永久地址</span>
           </div>
-          <p class="guide-desc">每个免费账号赠送 <strong>1 个永久固定子域名</strong>（<code>*.ngrok-free.app</code>）。复制 Token 与免费域名填入，点「安装」→「启用」，重启永不换地址（免费版含 1GB/月流量额度，首次网页授权需点一次 Visit Site）。</p>
+          <p class="guide-desc">每个免费账号赠送 <strong>1 个永久固定子域名</strong>（<code>*.ngrok-free.app</code>）。复制 Token 与免费域名填入，点「启用」，重启永不换地址（免费版含 1GB/月流量额度，首次网页授权需点一次 Visit Site）。</p>
           <button type="button" class="text-btn accent" data-ext="https://dashboard.ngrok.com/domains">前往领取免费域名与 Token ↗</button>
         </div>
 
@@ -271,7 +283,7 @@
             <span class="guide-tag free">免买域名 · 永久不限流</span>
           </div>
           <p class="guide-desc">安装并登录 Tailscale 后，官方免费分配永久 HTTPS 域名（<code>机器名.tailnet.ts.net</code>）。在 Tailscale 后台启用 Funnel 后，回到本面板点「启用」即可直连，无流量上限、无确认拦截页。</p>
-          <button type="button" class="text-btn accent" data-ext="https://tailscale.com/download/windows">下载 Tailscale 客户端 ↗</button>
+          <button type="button" class="text-btn accent" data-ext="https://tailscale.com/download">下载 Tailscale 客户端 ↗</button>
         </div>
 
         <div class="divider"></div>
