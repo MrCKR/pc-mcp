@@ -15,7 +15,9 @@ import { resolvePublicOrigin } from '../src/core/oauth.js'
 import { createPcMcpRuntime } from '../src/core/runtime.js'
 import { sanitizeToolInputSchema } from '../src/core/schema.js'
 import { listAllTools } from '../src/core/tools.js'
-import { buildTunnelArgs, createTunnelManager, deriveTunnelNameFromHostname, detectCloudflared, ensureIsolatedCloudflaredConfig } from '../src/core/tunnel.js'
+import { EventEmitter } from 'node:events'
+import { PassThrough } from 'node:stream'
+import { buildTunnelArgs, createTunnelManager, deriveTunnelNameFromHostname, detectCloudflared, ensureIsolatedCloudflaredConfig, humanizeTunnelError, parseQuickTunnelApiResponse } from '../src/core/tunnel.js'
 
 function pkcePair() {
   const verifier = 'pcmcp_verifier_0123456789abcdefghijklmnopqrstuvwxyzABCDEFG'
@@ -48,6 +50,32 @@ test('tunnel args isolate cloudflared from global ~/.cloudflared/config.yml 404 
   const cfgPath = ensureIsolatedCloudflaredConfig(dir)
   const quickArgs = buildTunnelArgs({ tunnelMode: 'quick', port: 17880 }, cfgPath)
   assert.deepEqual(quickArgs, ['tunnel', '--config', cfgPath, '--no-autoupdate', '--edge-ip-version', '4', '--protocol', 'http2', '--url', 'http://127.0.0.1:17880'])
+
+  const credQuickArgs = buildTunnelArgs({ tunnelMode: 'quick', port: 17880 }, cfgPath, { id: '11111111-2222-3333-4444-555555555555', credPath: '/tmp/quick-cred.json' })
+  assert.deepEqual(credQuickArgs, [
+    'tunnel', '--config', cfgPath, '--no-autoupdate', '--edge-ip-version', '4', '--protocol', 'http2',
+    '--credentials-file', '/tmp/quick-cred.json', 'run', '--url', 'http://127.0.0.1:17880', '11111111-2222-3333-4444-555555555555',
+  ])
+
+  // Cloudflare plain-text rate-limit response ("error code: 1015") and Go json.Unmarshal error are handled gracefully
+  const rlParsed = parseQuickTunnelApiResponse(429, 'error code: 1015')
+  assert.equal(rlParsed.ok, false)
+  assert.equal(rlParsed.rateLimited, true)
+  assert.match(rlParsed.message, /Error 1015/)
+  assert.match(humanizeTunnelError("failed to unmarshal quick Tunnel: invalid character 'e' looking for beginning of value"), /Error 1015/)
+
+  const okParsed = parseQuickTunnelApiResponse(200, JSON.stringify({
+    success: true,
+    result: {
+      id: 'aaaa1111-bbbb-2222-cccc-333344445555',
+      name: 'qt-demo',
+      hostname: 'fast-direct-demo.trycloudflare.com',
+      account_tag: 'acct123',
+      secret: 'c2VjcmV0',
+    },
+  }))
+  assert.equal(okParsed.ok, true)
+  assert.equal(okParsed.cred.hostname, 'fast-direct-demo.trycloudflare.com')
 
   const namedArgs = buildTunnelArgs({ tunnelMode: 'named', tunnelName: 'my-tun', port: 17880 }, cfgPath)
   assert.equal(namedArgs[0], 'tunnel')
@@ -658,4 +686,143 @@ test('regression: cloudflared installer heals 0-byte corrupt files, fails over t
   const parsedOneShot = JSON.parse(oneShotOut.trim())
   assert.equal(parsedOneShot.id, 77)
   assert.ok(parsedOneShot.result.tools.length >= 10)
+})
+
+test('Quick Tunnel allocates direct-first bypassing rate-limited proxies, reuses session creds, and falls back to Port-443 SSH on Error 1015', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'pc-mcp-qt-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+
+  // Create dummy managed cloudflared binary >= minCloudflaredBytes (64 bytes in test)
+  const binDir = join(dir, 'bin')
+  await mkdtemp(join(tmpdir(), 'noop-')).then(d => rm(d, { recursive: true, force: true }))
+  const { mkdir } = await import('node:fs/promises')
+  await mkdir(binDir, { recursive: true })
+  const fakeCfBin = join(binDir, process.platform === 'win32' ? 'cloudflared.exe' : 'cloudflared')
+  await writeFile(fakeCfBin, Buffer.alloc(128, 0x4D))
+
+  function makeMockProc(onSpawn) {
+    const proc = new EventEmitter()
+    proc.stdout = new PassThrough()
+    proc.stderr = new PassThrough()
+    proc.exitCode = null
+    proc.signalCode = null
+    proc.kill = () => {
+      if (proc.exitCode !== null) return
+      proc.exitCode = 0
+      proc.stdout.end()
+      proc.stderr.end()
+      proc.emit('exit', 0, null)
+      proc.emit('close', 0, null)
+    }
+    setImmediate(() => onSpawn(proc))
+    return proc
+  }
+
+  // Case 1: Direct unproxied allocation succeeds even when proxy fetch would return Error 1015, and strips HTTPS_PROXY on first edge connect
+  const spawnedCalls = []
+  let directCalls = 0
+  const prevProxy = process.env.HTTPS_PROXY
+  process.env.HTTPS_PROXY = 'http://127.0.0.1:7890'
+  t.after(() => {
+    if (prevProxy === undefined) delete process.env.HTTPS_PROXY
+    else process.env.HTTPS_PROXY = prevProxy
+  })
+
+  const tm1 = createTunnelManager({
+    dataDir: dir,
+    allowSystemLookup: false,
+    minCloudflaredBytes: 64,
+    enableSshQuickFallback: false,
+    directQuickTunnelPost: async () => {
+      directCalls += 1
+      return {
+        status: 200,
+        body: JSON.stringify({
+          success: true,
+          result: {
+            id: '99990000-aaaa-bbbb-cccc-111122223333',
+            name: 'qt-direct-ok',
+            hostname: 'clean-isp-direct.trycloudflare.com',
+            account_tag: 'acc_999',
+            secret: 'c2VjcmV0X2tleQ==',
+          },
+        }),
+      }
+    },
+    fetchImpl: async () => ({
+      status: 429,
+      text: async () => 'error code: 1015',
+    }),
+    spawnImpl: (bin, args, opts) => {
+      spawnedCalls.push({ bin, args, env: opts?.env || {} })
+      return makeMockProc(p => {
+        p.stderr.write('2026-12-24T00:00:00Z INF Registered tunnel connection connIndex=0\n')
+      })
+    },
+  })
+  t.after(() => tm1.dispose())
+
+  await tm1.sync({ enabled: true, tunnelMode: 'quick', port: 17880 })
+  await new Promise(r => setTimeout(r, 40))
+
+  assert.equal(directCalls, 1)
+  assert.equal(spawnedCalls.length, 1)
+  assert.ok(spawnedCalls[0].args.includes('--credentials-file'), 'Must run credentialed Quick Tunnel without cloudflared calling api.trycloudflare.com')
+  assert.equal(spawnedCalls[0].env.HTTPS_PROXY, undefined, 'Primary cloudflared edge attempt must run Direct without HTTPS_PROXY')
+  assert.equal(tm1.snapshot().status, 'running')
+  assert.equal(tm1.snapshot().dynamicUrl, 'https://clean-isp-direct.trycloudflare.com')
+
+  // Auto-reconnect reuses cached Quick Tunnel credentials without re-hitting api.trycloudflare.com!
+  await tm1.sync({ enabled: true, tunnelMode: 'quick', port: 17880 }, { forceRestart: true, isAutoRetry: true })
+  await new Promise(r => setTimeout(r, 40))
+  assert.equal(directCalls, 1, 'Auto-retry must reuse session Quick Tunnel credentials')
+  assert.equal(tm1.snapshot().dynamicUrl, 'https://clean-isp-direct.trycloudflare.com')
+  tm1.dispose()
+
+  // Case 2: Both Direct & Proxy return Cloudflare HTTP 429 "error code: 1015" (e.g. Global TUN on rate-limited airport IP)
+  // -> Automatically rescues via built-in Port-443 OpenSSH Quick Tunnel!
+  const sshCalls = []
+  const tm2 = createTunnelManager({
+    dataDir: dir,
+    allowSystemLookup: false,
+    minCloudflaredBytes: 64,
+    enableSshQuickFallback: true,
+    sshBinOverride: 'mock-ssh',
+    directQuickTunnelPost: async () => ({ status: 429, body: 'error code: 1015' }),
+    fetchImpl: async () => ({ status: 429, text: async () => 'error code: 1015' }),
+    spawnImpl: (bin, args) => {
+      sshCalls.push({ bin, args })
+      return makeMockProc(p => {
+        p.stdout.write('Your tunnel will expire in 60 minutes. https://dashboard.pinggy.io\n')
+        p.stdout.write('https://rescue-node-99.run.pinggy-free.link\n')
+      })
+    },
+  })
+  t.after(() => tm2.dispose())
+
+  await tm2.sync({ enabled: true, tunnelMode: 'quick', port: 17880 })
+  await new Promise(r => setTimeout(r, 40))
+
+  assert.equal(sshCalls.length, 1)
+  assert.equal(sshCalls[0].bin, 'mock-ssh')
+  assert.ok(sshCalls[0].args.includes('443'))
+  assert.equal(tm2.snapshot().status, 'running')
+  assert.equal(tm2.snapshot().dynamicUrl, 'https://rescue-node-99.run.pinggy-free.link')
+  tm2.dispose()
+
+  // Case 3: Both Direct & Proxy return Error 1015 AND SSH fallback unavailable -> clean Chinese Error 1015 hint (never Go invalid character 'e')
+  const tm3 = createTunnelManager({
+    dataDir: dir,
+    allowSystemLookup: false,
+    minCloudflaredBytes: 64,
+    enableSshQuickFallback: false,
+    directQuickTunnelPost: async () => ({ status: 429, body: 'error code: 1015' }),
+    fetchImpl: async () => ({ status: 429, text: async () => 'error code: 1015' }),
+  })
+  t.after(() => tm3.dispose())
+
+  await tm3.sync({ enabled: true, tunnelMode: 'quick', port: 17880 })
+  assert.equal(tm3.snapshot().status, 'error')
+  assert.match(tm3.snapshot().error, /Error 1015/)
+  assert.doesNotMatch(tm3.snapshot().error, /invalid character 'e'/)
 })

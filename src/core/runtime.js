@@ -192,7 +192,12 @@ export function createPcMcpRuntime({
       const requestedMode = payload.settings?.tunnelMode
       if (next.enabled && payload.autoInstall !== false) {
         if ((requestedMode === 'quick' || requestedMode === 'named') && !tunnel.snapshot().binaryInstalled) {
-          await tunnel.installCloudflared()
+          try {
+            await tunnel.installCloudflared()
+          } catch (dlErr) {
+            // In 'quick' mode, fall through so built-in Port-443 OpenSSH Quick Tunnel can still rescue!
+            if (requestedMode !== 'quick') throw dlErr
+          }
         } else if (requestedMode === 'ngrok' && !tunnel.snapshot().ngrokInstalled) {
           await tunnel.installNgrok()
         }

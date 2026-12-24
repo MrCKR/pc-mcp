@@ -546,7 +546,7 @@ $('activateQuickBtn').addEventListener('click', () => {
   void runButtonAction($('activateQuickBtn'), {
     action: 'save_settings',
     settings: { tunnelMode: 'quick' },
-    forceTunnelRestart: alreadyQuick,
+    forceTunnelRestart: true,
   }, {
     successToast: alreadyQuick ? '正在更换地址…' : '已开启临时穿透',
     checkTunnelStart: true,

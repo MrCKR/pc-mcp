@@ -2,6 +2,7 @@ import { execFile, spawn, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { createWriteStream, existsSync, mkdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { chmod, mkdir, open, rename, rm, stat } from 'node:fs/promises'
+import { request as httpsRequest } from 'node:https'
 import { createConnection } from 'node:net'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -13,6 +14,7 @@ import { defaultDataDir } from './store.js'
 const execFileAsync = promisify(execFile)
 // Exclude https://api.trycloudflare.com (printed in cloudflared error logs when Quick Tunnel allocation fails!)
 const QUICK_URL_RE = /https:\/\/(?!api\.trycloudflare\.com\b)[a-z0-9]+(?:-[a-z0-9]+)+\.trycloudflare\.com/i
+const PINGGY_URL_RE = /https:\/\/(?!dashboard\.pinggy\.io\b)[a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:pinggy-free\.link|free\.pinggy\.link|free\.pinggy\.net|pinggy\.link)/i
 const NGROK_URL_RE = /https:\/\/[a-z0-9.-]+\.ngrok(?:-free)?\.(?:app|dev|io|pizza)/i
 const LOGIN_URL_RE = /https:\/\/dash\.cloudflare\.com\/argotunnel[^\s"'<>]+/i
 const TAILSCALE_LOGIN_RE = /https:\/\/login\.tailscale\.com\/[^\s"'<>]+/i
@@ -189,12 +191,19 @@ export function inspectTailscaleStatus() {
   }
 }
 
-export function buildTunnelArgs(settings, isolatedConfigPath) {
+export function buildTunnelArgs(settings, isolatedConfigPath, quickCred = null) {
   const mode = settings.tunnelMode || 'none'
   const cfgArgs = isolatedConfigPath ? ['--config', isolatedConfigPath] : []
   // Force IPv4 edge + TCP HTTP/2 transport so domestic ISPs blocking UDP 7844 QUIC or broken IPv6 AAAA routes connect reliably!
   const netArgs = ['--no-autoupdate', '--edge-ip-version', '4', '--protocol', 'http2']
   if (mode === 'quick') {
+    if (quickCred?.id && quickCred?.credPath) {
+      return [
+        'tunnel', ...cfgArgs, ...netArgs,
+        '--credentials-file', quickCred.credPath,
+        'run', '--url', `http://127.0.0.1:${settings.port}`, quickCred.id,
+      ]
+    }
     return ['tunnel', ...cfgArgs, ...netArgs, '--url', `http://127.0.0.1:${settings.port}`]
   }
   const args = ['tunnel', ...cfgArgs, ...netArgs]
@@ -269,6 +278,122 @@ function cleanCloudflaredLogLine(line) {
   return String(line || '')
     .replace(/^\d{4}-\d{2}-\d{2}T\S+\s+(?:ERR|FTL|WRN|INF)\s+/i, '')
     .trim()
+}
+
+export function humanizeTunnelError(detail) {
+  const text = String(detail || '').trim()
+  if (!text) return ''
+  if (/invalid character 'e' looking for beginning of value|unmarshal quick Tunnel|error code:\s*1015\b/i.test(text)) {
+    return 'Cloudflare 临时隧道接口被限流 (Error 1015：当前代理/网络节点请求过多)，请切换或关闭代理节点重试，或改用 ngrok / Tailscale'
+  }
+  if (/error code:\s*10(?:05|20)\b/i.test(text)) {
+    return '当前网络或代理节点被 Cloudflare 拦截，请切换或关闭全局代理节点重试'
+  }
+  if (/Tunnel credentials file doesn't exist|tunnel .* not found/i.test(text)) {
+    return '隧道凭据不存在或已过期，请点击「开启 / 换新地址」重新获取'
+  }
+  if (/Cannot determine default origin certificate/i.test(text)) {
+    return '未检测到 Cloudflare 登录证书 (cert.pem)，请先点击「登录授权」'
+  }
+  return text
+}
+
+export function parseQuickTunnelApiResponse(statusCode, rawBody) {
+  const text = String(rawBody || '').trim()
+  if (/error code:\s*1015\b/i.test(text) || statusCode === 429) {
+    return {
+      ok: false,
+      rateLimited: true,
+      statusCode,
+      message: 'Cloudflare 临时隧道接口被限流 (Error 1015：当前代理/网络节点请求过多)',
+    }
+  }
+  const cfCodeMatch = text.match(/^error code:\s*(\d+)/i)
+  if (cfCodeMatch || statusCode === 403) {
+    const codeLabel = cfCodeMatch ? `Error ${cfCodeMatch[1]}` : `HTTP ${statusCode}`
+    return {
+      ok: false,
+      rateLimited: true,
+      statusCode,
+      message: `当前网络或代理节点被 Cloudflare 拦截 (${codeLabel})`,
+    }
+  }
+  if (!text.startsWith('{')) {
+    return {
+      ok: false,
+      rateLimited: statusCode >= 400 && statusCode < 500,
+      statusCode,
+      message: `Cloudflare 临时隧道接口返回异常 (HTTP ${statusCode || 0})`,
+    }
+  }
+  try {
+    const parsed = JSON.parse(text)
+    const r = parsed?.result
+    const hostname = normalizeHostname(r?.hostname || '')
+    if (parsed?.success && r?.id && hostname && r?.secret && r?.account_tag) {
+      return {
+        ok: true,
+        cred: {
+          id: String(r.id),
+          name: String(r.name || ''),
+          hostname,
+          accountTag: String(r.account_tag),
+          secret: String(r.secret),
+        },
+      }
+    }
+    const apiErr = Array.isArray(parsed?.errors) && parsed.errors[0]?.message
+      ? String(parsed.errors[0].message)
+      : `HTTP ${statusCode || 0}`
+    return {
+      ok: false,
+      rateLimited: statusCode === 429 || statusCode === 403,
+      statusCode,
+      message: `Cloudflare 临时隧道申请失败 (${apiErr})`,
+    }
+  } catch {
+    return {
+      ok: false,
+      rateLimited: false,
+      statusCode,
+      message: `Cloudflare 临时隧道响应解析失败 (HTTP ${statusCode || 0})`,
+    }
+  }
+}
+
+function defaultDirectQuickTunnelPost(url = 'https://api.trycloudflare.com/tunnel', timeoutMs = 7000) {
+  return new Promise((resolvePost, rejectPost) => {
+    let settled = false
+    const finish = (err, val) => {
+      if (settled) return
+      settled = true
+      if (err) rejectPost(err)
+      else resolvePost(val)
+    }
+    const req = httpsRequest(url, {
+      method: 'POST',
+      agent: false, // Bypasses global agents & Windows System Proxy so shared airport VPN exit IPs don't trigger CF 1015!
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'User-Agent': 'cloudflared/2026.3.0',
+        Connection: 'close',
+      },
+    }, res => {
+      let body = ''
+      res.setEncoding('utf8')
+      res.on('data', chunk => {
+        if (body.length < 65536) body += chunk
+      })
+      res.on('end', () => finish(null, { status: res.statusCode || 0, body }))
+      res.on('error', err => finish(err))
+    })
+    req.setTimeout(timeoutMs, () => {
+      req.destroy(new Error('直连申请临时隧道超时'))
+    })
+    req.on('error', err => finish(err))
+    req.end()
+  })
 }
 
 export function deriveTunnelNameFromHostname(hostname) {
@@ -503,9 +628,15 @@ function killChildProcess(proc) {
 export function createTunnelManager({
   dataDir = defaultDataDir(),
   fetchImpl = fetch,
+  spawnImpl = spawn,
+  directQuickTunnelPost = defaultDirectQuickTunnelPost,
+  enableSshQuickFallback = true,
+  sshBinOverride = '',
+  sshHostOverride = 'nokey@free.pinggy.io',
   verifyCloudflaredPart = verifyDownloadedCloudflared,
   minCloudflaredBytes = 20 * 1024 * 1024,
   allowSystemLookup = true,
+  edgeConnectTimeoutMs = 16_000,
   onUpdate,
 } = {}) {
   const tsFlagPath = join(dataDir, 'tailscale-funnel.flag')
@@ -513,6 +644,8 @@ export function createTunnelManager({
   let loginChild = null
   let loginTimeoutTimer = null
   let reconnectTimer = null
+  let edgeConnectTimer = null
+  let runSeq = 0
   let reconnectAttempt = 0
   let lastSyncedSettings = null
   let status = 'stopped'
@@ -537,7 +670,10 @@ export function createTunnelManager({
   let cachedTsInfo = { installed: false, running: false, dnsName: '', url: '', checkedAt: 0 }
   let envProbeInFlight = null
 
-  let skipSystemProxyNext = false
+  // Direct-First for cloudflared edge (only fall back to Windows System Proxy if direct connection fails!)
+  let useSystemProxyNext = false
+  let preferSystemProxyForEdge = false
+  let cachedQuickCred = null
 
   // Fast initial filesystem-only check (no spawnSync!)
   const initManagedCf = join(dataDir, 'bin', process.platform === 'win32' ? 'cloudflared.exe' : 'cloudflared')
@@ -686,11 +822,20 @@ export function createTunnelManager({
     }
   }
 
-  function scheduleAutoReconnect() {
+  function clearEdgeConnectTimer() {
+    if (edgeConnectTimer) {
+      clearTimeout(edgeConnectTimer)
+      edgeConnectTimer = null
+    }
+  }
+
+  function scheduleAutoReconnect(overrideDelayMs) {
     if (disposed || !lastSyncedSettings || !lastSyncedSettings.enabled) return
     if (activeMode === 'none') return
     clearReconnectTimer()
-    const delay = RECONNECT_DELAYS_MS[Math.min(reconnectAttempt, RECONNECT_DELAYS_MS.length - 1)]
+    const delay = typeof overrideDelayMs === 'number' && overrideDelayMs > 0
+      ? overrideDelayMs
+      : RECONNECT_DELAYS_MS[Math.min(reconnectAttempt, RECONNECT_DELAYS_MS.length - 1)]
     reconnectAttempt += 1
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null
@@ -725,7 +870,9 @@ export function createTunnelManager({
   }
 
   async function stop({ clearErr = true } = {}) {
+    runSeq += 1
     clearReconnectTimer()
+    clearEdgeConnectTimer()
     activeKey = ''
     dynamicUrl = ''
     if (clearErr) lastError = ''
@@ -746,7 +893,9 @@ export function createTunnelManager({
 
   function dispose() {
     disposed = true
+    runSeq += 1
     clearReconnectTimer()
+    clearEdgeConnectTimer()
     stopLogin()
     activeKey = ''
     dynamicUrl = ''
@@ -773,29 +922,304 @@ export function createTunnelManager({
     }
   }
 
-  async function startCloudflaredTunnel(settings, mode) {
-    await refreshEnvironmentAsync({ force: !cachedCfInfo.installed })
-    const binInfo = cachedCfInfo.installed
-      ? cachedCfInfo
-      : detectCloudflared(configuredBin, dataDir, { allowSystemLookup, minManagedBytes: minCloudflaredBytes })
-    if (!binInfo.installed) {
-      status = 'error'
-      lastError = '未检测到 cloudflared，请点击「安装组件」或重新点「开启」自动下载。'
-      emit()
-      return
+  async function allocateQuickTunnelForSession({ isAutoRetry = false } = {}) {
+    const QUICK_CRED_MAX_AGE_MS = 6 * 3600 * 1000
+    if (
+      isAutoRetry
+      && cachedQuickCred
+      && Date.now() - cachedQuickCred.allocatedAt < QUICK_CRED_MAX_AGE_MS
+      && existsSync(cachedQuickCred.credPath)
+    ) {
+      return { ok: true, cred: cachedQuickCred, reused: true, viaProxy: false, directNetworkError: false }
     }
-    const isolatedCfg = ensureIsolatedCloudflaredConfig(dataDir)
-    const args = buildTunnelArgs(settings, isolatedCfg)
+
+    const writeCred = (cred, meta = {}) => {
+      mkdirSync(dataDir, { recursive: true })
+      const credPath = join(dataDir, 'quick-tunnel-cred.json')
+      writeFileSync(credPath, JSON.stringify({
+        AccountTag: cred.accountTag,
+        TunnelSecret: cred.secret,
+        TunnelID: cred.id,
+        TunnelName: cred.name,
+      }), { encoding: 'utf8', mode: 0o600 })
+      const full = { ...cred, credPath, allocatedAt: Date.now() }
+      cachedQuickCred = full
+      return { ok: true, cred: full, reused: false, ...meta }
+    }
+
+    let directFailure = null
+    // 1. Primary: Direct unproxied HTTPS POST (bypasses shared Windows System Proxy exit IPs that trigger CF 1015!)
+    try {
+      const res = await directQuickTunnelPost('https://api.trycloudflare.com/tunnel', 7000)
+      const parsed = parseQuickTunnelApiResponse(res.status, res.body)
+      if (parsed.ok) return writeCred(parsed.cred, { viaProxy: false, directNetworkError: false })
+      directFailure = parsed
+    } catch (err) {
+      directFailure = {
+        ok: false,
+        rateLimited: false,
+        statusCode: 0,
+        networkError: true,
+        message: `直连 Cloudflare 接口失败 (${err instanceof Error ? err.message : String(err)})`,
+      }
+    }
+
+    // 2. Secondary: Try via fetchImpl (Electron System Proxy / corporate proxy / custom fetch) if direct failed
+    const sysProxy = await detectActiveSystemProxy()
+    if (directFailure?.networkError || sysProxy || fetchImpl !== fetch) {
+      const ac = new AbortController()
+      const timer = setTimeout(() => ac.abort(new Error('代理申请临时隧道超时')), 7000)
+      timer.unref?.()
+      try {
+        const resp = await fetchImpl('https://api.trycloudflare.com/tunnel', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json',
+            'User-Agent': 'cloudflared/2026.3.0',
+          },
+          signal: ac.signal,
+        })
+        const body = await resp.text()
+        const parsed = parseQuickTunnelApiResponse(resp.status, body)
+        if (parsed.ok) {
+          return writeCred(parsed.cred, {
+            viaProxy: true,
+            directNetworkError: Boolean(directFailure?.networkError),
+          })
+        }
+        if (!directFailure || (!directFailure.rateLimited && parsed.rateLimited) || directFailure.networkError) {
+          directFailure = parsed
+        }
+      } catch {
+        // Keep primary diagnosis
+      } finally {
+        clearTimeout(timer)
+      }
+    }
+
+    return directFailure || {
+      ok: false,
+      rateLimited: false,
+      statusCode: 0,
+      message: '无法连接 Cloudflare 临时隧道接口',
+    }
+  }
+
+  async function detectOpenSshPair() {
+    if (sshBinOverride) {
+      return { sshPath: sshBinOverride, keygenPath: '' }
+    }
+    if (process.platform === 'win32') {
+      const sysRoot = process.env.SystemRoot || 'C:\\Windows'
+      const winSsh = join(sysRoot, 'System32', 'OpenSSH', 'ssh.exe')
+      const winKeygen = join(sysRoot, 'System32', 'OpenSSH', 'ssh-keygen.exe')
+      if (existsSync(winSsh) && existsSync(winKeygen)) {
+        return { sshPath: winSsh, keygenPath: winKeygen }
+      }
+    } else {
+      for (const dir of ['/usr/bin', '/bin', '/usr/local/bin', '/opt/homebrew/bin']) {
+        const s = join(dir, 'ssh')
+        const k = join(dir, 'ssh-keygen')
+        if (existsSync(s) && existsSync(k)) return { sshPath: s, keygenPath: k }
+      }
+    }
+    const [sshPath, keygenPath] = await Promise.all([probeBinAsync('ssh'), probeBinAsync('ssh-keygen')])
+    return { sshPath, keygenPath }
+  }
+
+  async function startSshQuickTunnelFallback(settings, cfFailure, seq) {
+    if (!enableSshQuickFallback || disposed || seq !== runSeq) return false
+    const { sshPath, keygenPath } = await detectOpenSshPair()
+    if (disposed || seq !== runSeq) return true
+    if (!sshPath) return false
+
+    let keyArgs = []
+    if (!sshBinOverride) {
+      if (!keygenPath) return false
+      const sshDir = join(dataDir, 'ssh')
+      const keyPath = join(sshDir, 'quick_id_ed25519')
+      try {
+        await mkdir(sshDir, { recursive: true })
+        if (!existsSync(keyPath)) {
+          await rm(`${keyPath}.pub`, { force: true }).catch(() => {})
+          await execFileAsync(keygenPath, ['-t', 'ed25519', '-N', '', '-f', keyPath, '-q'], {
+            windowsHide: true,
+            stdio: 'ignore',
+            timeout: 8000,
+          })
+        }
+        if (!existsSync(keyPath)) return false
+        keyArgs = ['-i', keyPath, '-o', 'IdentitiesOnly=yes']
+      } catch {
+        return false
+      }
+    }
+
+    if (disposed || seq !== runSeq) return true
+
     status = 'starting'
     lastError = ''
     dynamicUrl = ''
     emit()
 
+    const nullHosts = process.platform === 'win32' ? 'NUL' : '/dev/null'
+    const sshArgs = [
+      '-p', '443',
+      '-T',
+      ...keyArgs,
+      '-o', 'StrictHostKeyChecking=no',
+      '-o', `UserKnownHostsFile=${nullHosts}`,
+      '-o', 'BatchMode=yes',
+      '-o', 'ExitOnForwardFailure=yes',
+      '-o', 'ServerAliveInterval=20',
+      '-o', 'ServerAliveCountMax=3',
+      '-o', 'ConnectTimeout=10',
+      '-R', `0:127.0.0.1:${settings.port}`,
+      sshHostOverride,
+    ]
+
+    let proc
+    try {
+      proc = spawnImpl(sshPath, sshArgs, {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      })
+    } catch {
+      return false
+    }
+
+    child = proc
+    let wasRunning = false
+    let latestSshErr = ''
+
+    clearEdgeConnectTimer()
+    edgeConnectTimer = setTimeout(() => {
+      edgeConnectTimer = null
+      if (child === proc && !wasRunning && status === 'starting') {
+        try { proc.kill() } catch {}
+      }
+    }, edgeConnectTimeoutMs)
+    edgeConnectTimer.unref?.()
+
+    const handleSshLine = line => {
+      if (child !== proc) return
+      const clean = String(line || '').replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '').trim()
+      if (!clean) return
+      if (!dynamicUrl) {
+        const match = clean.match(PINGGY_URL_RE) || clean.match(QUICK_URL_RE)
+        if (match) {
+          clearEdgeConnectTimer()
+          dynamicUrl = match[0].replace(/\/+$/, '')
+          status = 'running'
+          wasRunning = true
+          reconnectAttempt = 0
+          lastError = ''
+          emit()
+          return
+        }
+      }
+      if (/Permission denied|Connection closed|Connection timed out|Connection reset|remote port forwarding failed|Could not resolve/i.test(clean)) {
+        latestSshErr = clean.slice(0, 180)
+      }
+    }
+
+    if (proc.stdout) createInterface({ input: proc.stdout, crlfDelay: Infinity }).on('line', handleSshLine)
+    if (proc.stderr) createInterface({ input: proc.stderr, crlfDelay: Infinity }).on('line', handleSshLine)
+
+    proc.on('error', () => {
+      clearEdgeConnectTimer()
+      if (child !== proc) return
+      child = null
+      dynamicUrl = ''
+      status = 'error'
+      lastError = `${cfFailure?.message || '临时隧道连接失败'}，请切换或关闭代理节点重试，或改用 ngrok / Tailscale`
+      emit()
+    })
+
+    proc.on('close', () => {
+      clearEdgeConnectTimer()
+      if (child !== proc) return
+      child = null
+      dynamicUrl = ''
+      if (status !== 'stopped') {
+        status = 'error'
+        const baseReason = cfFailure?.message || latestSshErr || '临时隧道连接中断'
+        lastError = wasRunning
+          ? `临时隧道连接已断开（正在自动重连…）`
+          : `${baseReason}，请切换或关闭代理节点重试，或改用 ngrok / Tailscale`
+        emit()
+        if (wasRunning) {
+          scheduleAutoReconnect()
+        } else if (cfFailure?.rateLimited) {
+          scheduleAutoReconnect(45_000)
+        } else {
+          scheduleAutoReconnect()
+        }
+      }
+    })
+
+    return true
+  }
+
+  async function startCloudflaredTunnel(settings, mode, { isAutoRetry = false, seq = runSeq } = {}) {
+    await refreshEnvironmentAsync({ force: !cachedCfInfo.installed })
+    if (disposed || seq !== runSeq) return
+    const binInfo = cachedCfInfo.installed
+      ? cachedCfInfo
+      : detectCloudflared(configuredBin, dataDir, { allowSystemLookup, minManagedBytes: minCloudflaredBytes })
+    if (!binInfo.installed) {
+      if (mode === 'quick' && enableSshQuickFallback) {
+        const rescued = await startSshQuickTunnelFallback(settings, {
+          message: '未检测到 cloudflared 组件',
+          rateLimited: false,
+        }, seq)
+        if (disposed || seq !== runSeq || rescued) return
+      }
+      status = 'error'
+      lastError = '未检测到 cloudflared，请点击「安装组件」或重新点「开启」自动下载。'
+      emit()
+      return
+    }
+
+    status = 'starting'
+    lastError = ''
+    dynamicUrl = ''
+    emit()
+
+    let quickCred = null
+    let expectedQuickUrl = ''
+    if (mode === 'quick') {
+      if (!isAutoRetry) cachedQuickCred = null
+      const alloc = await allocateQuickTunnelForSession({ isAutoRetry })
+      if (disposed || seq !== runSeq) return
+      if (!alloc.ok) {
+        const fallbackStarted = await startSshQuickTunnelFallback(settings, alloc, seq)
+        if (disposed || seq !== runSeq) return
+        if (fallbackStarted) return
+        status = 'error'
+        lastError = `${alloc.message}，请切换或关闭代理节点重试，或改用 ngrok / Tailscale`
+        emit()
+        scheduleAutoReconnect(alloc.rateLimited ? 45_000 : undefined)
+        return
+      }
+      quickCred = alloc.cred
+      expectedQuickUrl = `https://${quickCred.hostname}`
+      if (alloc.viaProxy && alloc.directNetworkError) {
+        useSystemProxyNext = true
+      }
+    }
+
+    const isolatedCfg = ensureIsolatedCloudflaredConfig(dataDir)
+    const args = buildTunnelArgs(settings, isolatedCfg, quickCred)
+
     const rawName = String(settings.tunnelName || '').trim()
     const looksLikeJwtToken = rawName.length > 64 && !rawName.includes('-') && /^[A-Za-z0-9+/=._]+$/.test(rawName)
     const tokenValue = settings.tunnelToken || (looksLikeJwtToken ? rawName : '')
 
-    // Skip 2026.12+ startup hard-fail prechecks and inherit active Windows System Proxy when listening!
+    const availableSysProxy = await detectActiveSystemProxy()
+    if (disposed || seq !== runSeq) return
+
     const childEnv = {
       ...process.env,
       TUNNEL_NO_PRECHECKS: 'true',
@@ -804,26 +1228,27 @@ export function createTunnelManager({
       childEnv.TUNNEL_TOKEN = tokenValue
     }
 
+    // Direct-First: avoid routing Cloudflare tunnel traffic through shared airport proxies unless direct fails!
     let usedAutoProxy = false
-    if (!skipSystemProxyNext) {
-      const sysProxy = await detectActiveSystemProxy()
-      if (sysProxy) {
-        childEnv.HTTPS_PROXY = sysProxy
-        childEnv.HTTP_PROXY = sysProxy
-        childEnv.NO_PROXY = '127.0.0.1,localhost,::1'
-        usedAutoProxy = true
-      }
+    const shouldUseProxy = Boolean(availableSysProxy && (useSystemProxyNext || preferSystemProxyForEdge))
+    useSystemProxyNext = false
+    if (shouldUseProxy) {
+      childEnv.HTTPS_PROXY = availableSysProxy
+      childEnv.HTTP_PROXY = availableSysProxy
+      childEnv.NO_PROXY = '127.0.0.1,localhost,::1'
+      usedAutoProxy = true
     } else {
-      skipSystemProxyNext = false
       delete childEnv.HTTPS_PROXY
       delete childEnv.HTTP_PROXY
+      delete childEnv.ALL_PROXY
       delete childEnv.https_proxy
       delete childEnv.http_proxy
+      delete childEnv.all_proxy
     }
 
     let proc
     try {
-      proc = spawn(binInfo.path, args, {
+      proc = spawnImpl(binInfo.path, args, {
         env: childEnv,
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
@@ -843,6 +1268,17 @@ export function createTunnelManager({
     let wasRunning = false
     let latestErrLine = ''
     let lastNonBannerLine = ''
+    let timedOutEdge = false
+
+    clearEdgeConnectTimer()
+    edgeConnectTimer = setTimeout(() => {
+      edgeConnectTimer = null
+      if (child === proc && !wasRunning && status === 'starting') {
+        timedOutEdge = true
+        try { proc.kill() } catch {}
+      }
+    }, edgeConnectTimeoutMs)
+    edgeConnectTimer.unref?.()
 
     const handleLine = line => {
       const trimmed = line.trim()
@@ -850,6 +1286,8 @@ export function createTunnelManager({
       if (child === proc && mode === 'quick' && !dynamicUrl) {
         const match = trimmed.match(QUICK_URL_RE)
         if (match) {
+          clearEdgeConnectTimer()
+          if (usedAutoProxy) preferSystemProxyForEdge = true
           dynamicUrl = match[0].replace(/\/+$/, '')
           status = 'running'
           wasRunning = true
@@ -859,6 +1297,11 @@ export function createTunnelManager({
         }
       }
       if (child === proc && /Registered tunnel connection|Connection .* registered/i.test(trimmed)) {
+        clearEdgeConnectTimer()
+        if (usedAutoProxy) preferSystemProxyForEdge = true
+        if (mode === 'quick' && expectedQuickUrl && !dynamicUrl) {
+          dynamicUrl = expectedQuickUrl
+        }
         if (mode === 'named' || dynamicUrl) {
           status = 'running'
           wasRunning = true
@@ -871,7 +1314,7 @@ export function createTunnelManager({
         if (!/Failed to dial a quic connection/i.test(trimmed)) {
           latestErrLine = cleanCloudflaredLogLine(trimmed).slice(0, 220)
           if (child === proc && status !== 'running') {
-            lastError = latestErrLine
+            lastError = humanizeTunnelError(latestErrLine)
             emit()
           }
         }
@@ -884,6 +1327,7 @@ export function createTunnelManager({
     if (proc.stderr) createInterface({ input: proc.stderr, crlfDelay: Infinity }).on('line', handleLine)
 
     proc.on('error', err => {
+      clearEdgeConnectTimer()
       if (child !== proc) return
       child = null
       dynamicUrl = ''
@@ -893,23 +1337,66 @@ export function createTunnelManager({
     })
     // Use 'close' (not 'exit'!) so stdout/stderr readline finishes flushing fatal error lines BEFORE we read latestErrLine!
     proc.on('close', (code, sig) => {
+      clearEdgeConnectTimer()
       if (child !== proc) return
       child = null
       dynamicUrl = ''
       if (status !== 'stopped') {
+        const rawDetail = latestErrLine || lastNonBannerLine || (timedOutEdge ? 'Cloudflare 边缘端口 (7844) 连接超时' : '')
+        const friendlyDetail = humanizeTunnelError(rawDetail)
+
+        if (!wasRunning) {
+          let credInvalidated = false
+          if (mode === 'quick' && cachedQuickCred && /Tunnel credentials file|tunnel .* not found|Unauthorized|authentication/i.test(rawDetail)) {
+            cachedQuickCred = null
+            credInvalidated = true
+          }
+
+          // Direct edge failed and a System Proxy exists -> try System Proxy immediately on next retry!
+          if (!usedAutoProxy && availableSysProxy && !credInvalidated) {
+            useSystemProxyNext = true
+            status = 'starting'
+            lastError = ''
+            emit()
+            scheduleAutoReconnect(400)
+            return
+          }
+
+          if (usedAutoProxy) {
+            preferSystemProxyForEdge = false
+          }
+
+          // Both direct & proxy edge failed (e.g. TCP 7844 blocked by firewall) in Quick mode -> rescue via Port-443 SSH fallback!
+          if (mode === 'quick' && enableSshQuickFallback && !credInvalidated && seq === runSeq && !disposed) {
+            void startSshQuickTunnelFallback(settings, {
+              message: friendlyDetail || 'Cloudflare 边缘连接失败',
+              rateLimited: /Error 1015|限流/i.test(friendlyDetail),
+            }, seq).then(started => {
+              if (!started && seq === runSeq && !disposed) {
+                status = 'error'
+                lastError = friendlyDetail
+                  ? `穿透连接失败：${friendlyDetail}`
+                  : `cloudflared 已退出（code=${code ?? 'null'}, signal=${sig ?? 'null'}）`
+                emit()
+                scheduleAutoReconnect()
+              }
+            })
+            return
+          }
+        }
+
         status = 'error'
-        const detail = latestErrLine || lastNonBannerLine
-        lastError = detail
-          ? `穿透连接失败：${detail}`
+        const alreadyPrefixed = /^(?:Cloudflare |当前网络|隧道凭据|未检测到|穿透连接失败)/.test(friendlyDetail)
+        lastError = friendlyDetail
+          ? (alreadyPrefixed ? friendlyDetail : `穿透连接失败：${friendlyDetail}`)
           : (lastError || `cloudflared 已退出（code=${code ?? 'null'}, signal=${sig ?? 'null'}）`)
         emit()
-        // If auto-detected Windows System Proxy failed before connecting, retry direct without proxy next!
-        if (!wasRunning && usedAutoProxy) {
-          skipSystemProxyNext = true
-        }
-        const fatalAuthErr = /Tunnel credentials file doesn't exist|Unauthorized|invalid tunnel token|Cannot determine default origin certificate/i.test(lastError)
+
+        const fatalAuthErr = mode === 'named'
+          && /Tunnel credentials file doesn't exist|Unauthorized|invalid tunnel token|Cannot determine default origin certificate|未检测到 Cloudflare 登录证书/i.test(`${rawDetail} ${lastError}`)
+        const isRateLimited = /Error 1015|限流/i.test(lastError)
         if (wasRunning || !fatalAuthErr) {
-          scheduleAutoReconnect()
+          scheduleAutoReconnect(isRateLimited ? 45_000 : undefined)
         }
       }
     })
@@ -1143,10 +1630,11 @@ export function createTunnelManager({
       await stop({ clearErr: true })
       if (disposed) return
       activeKey = key
+      const currentSeq = runSeq
 
       try {
         if (mode === 'quick' || mode === 'named') {
-          await startCloudflaredTunnel(settings, mode)
+          await startCloudflaredTunnel(settings, mode, { isAutoRetry, seq: currentSeq })
         } else if (mode === 'ngrok') {
           await startNgrokTunnel(settings)
         } else if (mode === 'tailscale') {
