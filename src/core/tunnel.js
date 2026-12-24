@@ -2,6 +2,7 @@ import { execFile, spawn, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { createWriteStream, existsSync, mkdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { chmod, mkdir, open, rename, rm, stat } from 'node:fs/promises'
+import { createConnection } from 'node:net'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -52,20 +53,24 @@ export function ensureIsolatedCloudflaredConfig(dataDir = defaultDataDir()) {
   return cfgPath
 }
 
-export function detectCloudflared(configured = 'cloudflared', dataDir = defaultDataDir(), { allowSystemLookup = true } = {}) {
+export function detectCloudflared(
+  configured = 'cloudflared',
+  dataDir = defaultDataDir(),
+  { allowSystemLookup = true, minManagedBytes = 20 * 1024 * 1024 } = {},
+) {
   const candidate = (configured || 'cloudflared').trim()
   if (candidate !== 'cloudflared' && isValidBinaryFile(candidate, 500_000)) {
     return { installed: true, path: candidate }
   }
   const managedBin = join(dataDir, 'bin', process.platform === 'win32' ? 'cloudflared.exe' : 'cloudflared')
-  if (isValidBinaryFile(managedBin, 2_000_000)) {
+  if (isValidBinaryFile(managedBin, minManagedBytes)) {
     return { installed: true, path: managedBin }
   }
-  // Self-heal truncated 0-byte residue left by an interrupted older version when not actively locked
+  // Self-heal any truncated partial download (< 20 MB; real cloudflared is ~38-56 MB) left by interrupted runs
   if (existsSync(managedBin)) {
     try {
       const st = statSync(managedBin)
-      if (st.isFile() && st.size < 500_000) unlinkSync(managedBin)
+      if (st.isFile() && st.size < minManagedBytes) unlinkSync(managedBin)
     } catch {}
   }
   if (!allowSystemLookup) {
@@ -187,10 +192,12 @@ export function inspectTailscaleStatus() {
 export function buildTunnelArgs(settings, isolatedConfigPath) {
   const mode = settings.tunnelMode || 'none'
   const cfgArgs = isolatedConfigPath ? ['--config', isolatedConfigPath] : []
+  // Force IPv4 edge + TCP HTTP/2 transport so domestic ISPs blocking UDP 7844 QUIC or broken IPv6 AAAA routes connect reliably!
+  const netArgs = ['--no-autoupdate', '--edge-ip-version', '4', '--protocol', 'http2']
   if (mode === 'quick') {
-    return ['tunnel', ...cfgArgs, '--no-autoupdate', '--url', `http://127.0.0.1:${settings.port}`]
+    return ['tunnel', ...cfgArgs, ...netArgs, '--url', `http://127.0.0.1:${settings.port}`]
   }
-  const args = ['tunnel', ...cfgArgs, '--no-autoupdate']
+  const args = ['tunnel', ...cfgArgs, ...netArgs]
   const rawName = String(settings.tunnelName || '').trim()
   const looksLikeJwtToken = rawName.length > 64 && !rawName.includes('-') && /^[A-Za-z0-9+/=._]+$/.test(rawName)
   if (settings.tunnelToken || looksLikeJwtToken) {
@@ -203,6 +210,65 @@ export function buildTunnelArgs(settings, isolatedConfigPath) {
   }
   args.push('run', '--url', `http://127.0.0.1:${settings.port}`, rawName)
   return args
+}
+
+function testTcpReachable(host, port, timeoutMs = 220) {
+  return new Promise(resolveOk => {
+    let done = false
+    const finish = ok => {
+      if (done) return
+      done = true
+      try { sock.destroy() } catch {}
+      resolveOk(ok)
+    }
+    const sock = createConnection({ host, port })
+    sock.setTimeout(timeoutMs)
+    sock.once('connect', () => finish(true))
+    sock.once('timeout', () => finish(false))
+    sock.once('error', () => finish(false))
+  })
+}
+
+async function detectActiveSystemProxy() {
+  const envProxy = process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.https_proxy || process.env.http_proxy || ''
+  if (envProxy) return envProxy.trim()
+  if (process.platform !== 'win32') return ''
+  try {
+    const { stdout } = await execFileAsync('reg', [
+      'query',
+      'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings',
+    ], { windowsHide: true, timeout: 2500 })
+    const out = String(stdout || '')
+    if (!/ProxyEnable\s+REG_DWORD\s+0x1\b/i.test(out)) return ''
+    const srvMatch = out.match(/ProxyServer\s+REG_SZ\s+([^\r\n]+)/i)
+    if (!srvMatch) return ''
+    let raw = srvMatch[1].trim()
+    if (!raw) return ''
+    if (raw.includes('=')) {
+      const pairs = Object.fromEntries(
+        raw.split(';').map(s => s.trim()).filter(Boolean).map(s => {
+          const eq = s.indexOf('=')
+          return eq > 0 ? [s.slice(0, eq).toLowerCase(), s.slice(eq + 1)] : ['', '']
+        }),
+      )
+      raw = pairs.https || pairs.http || ''
+    }
+    if (!raw) return ''
+    const normalized = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `http://${raw}`
+    const parsed = new URL(normalized)
+    const port = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80))
+    if (!parsed.hostname || !port) return ''
+    const alive = await testTcpReachable(parsed.hostname, port, 240)
+    return alive ? normalized : ''
+  } catch {
+    return ''
+  }
+}
+
+function cleanCloudflaredLogLine(line) {
+  return String(line || '')
+    .replace(/^\d{4}-\d{2}-\d{2}T\S+\s+(?:ERR|FTL|WRN|INF)\s+/i, '')
+    .trim()
 }
 
 export function deriveTunnelNameFromHostname(hostname) {
@@ -438,7 +504,7 @@ export function createTunnelManager({
   dataDir = defaultDataDir(),
   fetchImpl = fetch,
   verifyCloudflaredPart = verifyDownloadedCloudflared,
-  minCloudflaredBytes = 10 * 1024 * 1024,
+  minCloudflaredBytes = 20 * 1024 * 1024,
   allowSystemLookup = true,
   onUpdate,
 } = {}) {
@@ -471,9 +537,11 @@ export function createTunnelManager({
   let cachedTsInfo = { installed: false, running: false, dnsName: '', url: '', checkedAt: 0 }
   let envProbeInFlight = null
 
+  let skipSystemProxyNext = false
+
   // Fast initial filesystem-only check (no spawnSync!)
   const initManagedCf = join(dataDir, 'bin', process.platform === 'win32' ? 'cloudflared.exe' : 'cloudflared')
-  if (isValidBinaryFile(initManagedCf, 2_000_000)) {
+  if (isValidBinaryFile(initManagedCf, minCloudflaredBytes)) {
     cachedCfInfo = { installed: true, path: initManagedCf, checkedAt: Date.now() }
   }
   const initManagedNgrok = join(dataDir, 'bin', process.platform === 'win32' ? 'ngrok.exe' : 'ngrok')
@@ -513,22 +581,30 @@ export function createTunnelManager({
         const managedCf = join(dataDir, 'bin', process.platform === 'win32' ? 'cloudflared.exe' : 'cloudflared')
         if (cand !== 'cloudflared' && isValidBinaryFile(cand, 500_000)) {
           cf = { installed: true, path: cand }
-        } else if (isValidBinaryFile(managedCf, 2_000_000)) {
+        } else if (isValidBinaryFile(managedCf, minCloudflaredBytes)) {
           cf = { installed: true, path: managedCf }
-        } else if (allowSystemLookup) {
-          const commonCf = process.platform === 'win32'
-            ? [
-                join(process.env.ProgramFiles || 'C:\\Program Files', 'cloudflared', 'cloudflared.exe'),
-                join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'cloudflared', 'cloudflared.exe'),
-                join(process.env.LOCALAPPDATA || '', 'Microsoft', 'WinGet', 'Links', 'cloudflared.exe'),
-              ]
-            : ['/opt/homebrew/bin/cloudflared', '/usr/local/bin/cloudflared', '/usr/bin/cloudflared']
-          const hit = commonCf.find(f => f && isValidBinaryFile(f, 500_000))
-          if (hit) {
-            cf = { installed: true, path: hit }
-          } else {
-            const viaPath = await probeBinAsync('cloudflared')
-            if (viaPath && isValidBinaryFile(viaPath, 100_000)) cf = { installed: true, path: viaPath }
+        } else {
+          if (existsSync(managedCf)) {
+            try {
+              const st = statSync(managedCf)
+              if (st.isFile() && st.size < minCloudflaredBytes) unlinkSync(managedCf)
+            } catch {}
+          }
+          if (allowSystemLookup) {
+            const commonCf = process.platform === 'win32'
+              ? [
+                  join(process.env.ProgramFiles || 'C:\\Program Files', 'cloudflared', 'cloudflared.exe'),
+                  join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'cloudflared', 'cloudflared.exe'),
+                  join(process.env.LOCALAPPDATA || '', 'Microsoft', 'WinGet', 'Links', 'cloudflared.exe'),
+                ]
+              : ['/opt/homebrew/bin/cloudflared', '/usr/local/bin/cloudflared', '/usr/bin/cloudflared']
+            const hit = commonCf.find(f => f && isValidBinaryFile(f, 500_000))
+            if (hit) {
+              cf = { installed: true, path: hit }
+            } else {
+              const viaPath = await probeBinAsync('cloudflared')
+              if (viaPath && isValidBinaryFile(viaPath, 100_000)) cf = { installed: true, path: viaPath }
+            }
           }
         }
 
@@ -699,7 +775,9 @@ export function createTunnelManager({
 
   async function startCloudflaredTunnel(settings, mode) {
     await refreshEnvironmentAsync({ force: !cachedCfInfo.installed })
-    const binInfo = cachedCfInfo.installed ? cachedCfInfo : detectCloudflared(configuredBin, dataDir)
+    const binInfo = cachedCfInfo.installed
+      ? cachedCfInfo
+      : detectCloudflared(configuredBin, dataDir, { allowSystemLookup, minManagedBytes: minCloudflaredBytes })
     if (!binInfo.installed) {
       status = 'error'
       lastError = '未检测到 cloudflared，请点击「安装组件」或重新点「开启」自动下载。'
@@ -716,25 +794,60 @@ export function createTunnelManager({
     const rawName = String(settings.tunnelName || '').trim()
     const looksLikeJwtToken = rawName.length > 64 && !rawName.includes('-') && /^[A-Za-z0-9+/=._]+$/.test(rawName)
     const tokenValue = settings.tunnelToken || (looksLikeJwtToken ? rawName : '')
-    const childEnv = { ...process.env }
+
+    // Skip 2026.12+ startup hard-fail prechecks and inherit active Windows System Proxy when listening!
+    const childEnv = {
+      ...process.env,
+      TUNNEL_NO_PRECHECKS: 'true',
+    }
     if (mode === 'named' && tokenValue) {
       childEnv.TUNNEL_TOKEN = tokenValue
     }
 
-    const proc = spawn(binInfo.path, args, {
-      env: childEnv,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-    })
+    let usedAutoProxy = false
+    if (!skipSystemProxyNext) {
+      const sysProxy = await detectActiveSystemProxy()
+      if (sysProxy) {
+        childEnv.HTTPS_PROXY = sysProxy
+        childEnv.HTTP_PROXY = sysProxy
+        childEnv.NO_PROXY = '127.0.0.1,localhost,::1'
+        usedAutoProxy = true
+      }
+    } else {
+      skipSystemProxyNext = false
+      delete childEnv.HTTPS_PROXY
+      delete childEnv.HTTP_PROXY
+      delete childEnv.https_proxy
+      delete childEnv.http_proxy
+    }
+
+    let proc
+    try {
+      proc = spawn(binInfo.path, args, {
+        env: childEnv,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      })
+    } catch (spawnErr) {
+      const managedCf = join(dataDir, 'bin', process.platform === 'win32' ? 'cloudflared.exe' : 'cloudflared')
+      if (binInfo.path === managedCf && existsSync(managedCf)) {
+        try { unlinkSync(managedCf) } catch {}
+        cachedCfInfo = { installed: false, path: 'cloudflared', checkedAt: Date.now() }
+      }
+      status = 'error'
+      lastError = `cloudflared 文件损坏或被系统拦截 (${spawnErr.code || spawnErr.message})，请重新点「开启」自动重下。`
+      emit()
+      return
+    }
     child = proc
     let wasRunning = false
     let latestErrLine = ''
+    let lastNonBannerLine = ''
 
     const handleLine = line => {
-      if (child !== proc) return
       const trimmed = line.trim()
       if (!trimmed) return
-      if (mode === 'quick' && !dynamicUrl) {
+      if (child === proc && mode === 'quick' && !dynamicUrl) {
         const match = trimmed.match(QUICK_URL_RE)
         if (match) {
           dynamicUrl = match[0].replace(/\/+$/, '')
@@ -745,7 +858,7 @@ export function createTunnelManager({
           emit()
         }
       }
-      if (/Registered tunnel connection|Connection .* registered/i.test(trimmed)) {
+      if (child === proc && /Registered tunnel connection|Connection .* registered/i.test(trimmed)) {
         if (mode === 'named' || dynamicUrl) {
           status = 'running'
           wasRunning = true
@@ -754,13 +867,16 @@ export function createTunnelManager({
           emit()
         }
       }
-      if (/ERR |error=/i.test(trimmed)) {
-        latestErrLine = trimmed.slice(0, 220)
-        // Do not overwrite running state with transient QUIC fallback warnings unless process exits!
-        if (status !== 'running' && !/Failed to dial a quic connection/i.test(trimmed)) {
-          lastError = latestErrLine
-          emit()
+      if (/\b(?:ERR|FTL)\b|error[:=\s]|failed to|Incorrect Usage|Unable to|invalid|denied|timeout|refused/i.test(trimmed)) {
+        if (!/Failed to dial a quic connection/i.test(trimmed)) {
+          latestErrLine = cleanCloudflaredLogLine(trimmed).slice(0, 220)
+          if (child === proc && status !== 'running') {
+            lastError = latestErrLine
+            emit()
+          }
         }
+      } else if (!/^\+---|\|\s*$|Thank you for trying|Requesting new quick Tunnel|will not automatically update|Starting metrics server|Generated Connector ID|Initial protocol|Settings: map\[|GOOS:/i.test(trimmed)) {
+        lastNonBannerLine = cleanCloudflaredLogLine(trimmed).slice(0, 220)
       }
     }
 
@@ -775,15 +891,23 @@ export function createTunnelManager({
       lastError = `启动 cloudflared 失败：${err.message}`
       emit()
     })
-    proc.on('exit', (code, sig) => {
+    // Use 'close' (not 'exit'!) so stdout/stderr readline finishes flushing fatal error lines BEFORE we read latestErrLine!
+    proc.on('close', (code, sig) => {
       if (child !== proc) return
       child = null
       dynamicUrl = ''
       if (status !== 'stopped') {
         status = 'error'
-        lastError = latestErrLine || lastError || `cloudflared 已退出（code=${code ?? 'null'}, signal=${sig ?? 'null'}）`
+        const detail = latestErrLine || lastNonBannerLine
+        lastError = detail
+          ? `穿透连接失败：${detail}`
+          : (lastError || `cloudflared 已退出（code=${code ?? 'null'}, signal=${sig ?? 'null'}）`)
         emit()
-        const fatalAuthErr = /Tunnel credentials file doesn't exist|Unauthorized|invalid tunnel token/i.test(lastError)
+        // If auto-detected Windows System Proxy failed before connecting, retry direct without proxy next!
+        if (!wasRunning && usedAutoProxy) {
+          skipSystemProxyNext = true
+        }
+        const fatalAuthErr = /Tunnel credentials file doesn't exist|Unauthorized|invalid tunnel token|Cannot determine default origin certificate/i.test(lastError)
         if (wasRunning || !fatalAuthErr) {
           scheduleAutoReconnect()
         }
@@ -821,7 +945,16 @@ export function createTunnelManager({
     dynamicUrl = ''
     emit()
 
+    const childEnv = { ...process.env }
+    const sysProxy = await detectActiveSystemProxy()
+    if (sysProxy) {
+      childEnv.HTTPS_PROXY = sysProxy
+      childEnv.HTTP_PROXY = sysProxy
+      childEnv.NO_PROXY = '127.0.0.1,localhost,::1'
+    }
+
     const proc = spawn(binInfo.path, args, {
+      env: childEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     })
@@ -1030,7 +1163,7 @@ export function createTunnelManager({
   }
 
   async function installCloudflared() {
-    const existing = detectCloudflared(configuredBin, dataDir, { allowSystemLookup })
+    const existing = detectCloudflared(configuredBin, dataDir, { allowSystemLookup, minManagedBytes: minCloudflaredBytes })
     if (existing.installed) {
       cachedCfInfo = { ...existing, checkedAt: Date.now() }
       return existing
@@ -1221,10 +1354,17 @@ export function createTunnelManager({
     loginError = ''
     emit()
 
+    const sysProxy = await detectActiveSystemProxy()
+
     return new Promise((resolvePromise, rejectPromise) => {
       let settled = false
       let stderrBuf = ''
       const childEnv = { ...process.env }
+      if (sysProxy) {
+        childEnv.HTTPS_PROXY = sysProxy
+        childEnv.HTTP_PROXY = sysProxy
+        childEnv.NO_PROXY = '127.0.0.1,localhost,::1'
+      }
       if (suppressAutoBrowser) {
         childEnv.BROWSER = 'echo'
       }
@@ -1323,10 +1463,18 @@ export function createTunnelManager({
     if (!hasValidCertPem()) throw new Error('请先完成 Cloudflare 登录授权。')
 
     const isolatedCfg = ensureIsolatedCloudflaredConfig(dataDir)
+    const cmdEnv = { ...process.env }
+    const sysProxy = await detectActiveSystemProxy()
+    if (sysProxy) {
+      cmdEnv.HTTPS_PROXY = sysProxy
+      cmdEnv.HTTP_PROXY = sysProxy
+      cmdEnv.NO_PROXY = '127.0.0.1,localhost,::1'
+    }
     let tunnelId = ''
     let tunnelToken = ''
     try {
       const { stdout, stderr } = await execFileAsync(binInfo.path, ['tunnel', '--config', isolatedCfg, 'create', cleanName], {
+        env: cmdEnv,
         windowsHide: true,
         timeout: 30000,
       })
@@ -1338,6 +1486,7 @@ export function createTunnelManager({
         throw new Error(`创建隧道失败：${combined.trim().slice(0, 220)}`)
       }
       const { stdout } = await execFileAsync(binInfo.path, ['tunnel', '--config', isolatedCfg, 'list', '--output', 'json'], {
+        env: cmdEnv,
         windowsHide: true,
         timeout: 20000,
       })
@@ -1348,6 +1497,7 @@ export function createTunnelManager({
         const localCred = join(homedir(), '.cloudflared', `${tunnelId}.json`)
         if (!existsSync(localCred)) {
           const { stdout: tokOut } = await execFileAsync(binInfo.path, ['tunnel', '--config', isolatedCfg, 'token', tunnelId], {
+            env: cmdEnv,
             windowsHide: true,
             timeout: 20000,
           })
@@ -1358,6 +1508,7 @@ export function createTunnelManager({
 
     const targetRef = tunnelId || cleanName
     await execFileAsync(binInfo.path, ['tunnel', '--config', isolatedCfg, 'route', 'dns', '--overwrite-dns', targetRef, cleanHost], {
+      env: cmdEnv,
       windowsHide: true,
       timeout: 30000,
     })

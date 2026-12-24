@@ -273,8 +273,8 @@ async function refreshTrayState() {
       click: () => (flyout?.isVisible() ? hideFlyout() : showFlyout(tray?.getBounds())),
     },
     {
-      label: snap.publicMcpUrl ? '复制公网 MCP 地址' : '复制本机 MCP 地址',
-      click: () => clipboard.writeText(snap.publicMcpUrl || snap.localUrl),
+      label: snap.publicMcpUrl ? '复制公网直连地址（含 Key）' : '复制本机直连地址（含 Key）',
+      click: () => clipboard.writeText(snap.connectUrl || snap.directKeyUrl || snap.publicMcpUrl || snap.localUrl),
     },
     {
       label: '复制连接密码',

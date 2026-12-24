@@ -272,12 +272,12 @@ function render(state) {
 
   renderTabs(state)
 
-  // Endpoint bar
+  // Endpoint bar (displays & copies full 1-click URL with ?key= included!)
   const isAllocating = running && settings.tunnelMode !== 'none' && !state.publicMcpUrl && (tunnel.status === 'starting' || tunnel.installing || tunnel.installingNgrok)
-  const displayUrl = state.publicMcpUrl || (isAllocating ? '正在准备公网地址…' : state.localUrl)
+  const targetCopyUrl = state.connectUrl || state.directKeyUrl || state.publicMcpUrl || state.localKeyUrl || state.localUrl
+  const displayUrl = isAllocating ? '正在准备公网地址…' : targetCopyUrl
   $('primaryUrl').textContent = displayUrl
-  $('primaryUrl').title = isAllocating ? '正在准备公网地址，点击可先复制本机地址' : `${displayUrl}（点击复制）`
-  $('copyDirectUrlBtn').hidden = !state.directKeyUrl
+  $('primaryUrl').title = isAllocating ? '正在准备公网地址，点击可先复制本机带 Key 地址' : `${targetCopyUrl}（点击一键复制）`
 
   // Tunnel section subtitle
   if (!settings.enabled) {
@@ -511,21 +511,16 @@ for (const id of ['oneClickHostname', 'publicUrl', 'tunnelName', 'ngrokAuthToken
   el.addEventListener('input', () => dirtyFields.add(id))
 }
 
-// Copy actions
+// Copy actions (1-click copies URL + ?key= together!)
 const copyActiveUrl = async () => {
   if (!currentState) return
-  const target = currentState.publicMcpUrl || currentState.localUrl
-  const label = currentState.publicMcpUrl ? '已复制公网地址' : '已复制本机地址'
+  const target = currentState.connectUrl || currentState.directKeyUrl || currentState.publicMcpUrl || currentState.localKeyUrl || currentState.localUrl
+  const label = currentState.publicMcpUrl ? '已复制公网直连地址（含 Key）' : '已复制本机直连地址（含 Key）'
   await copyToClipboard(target, label)
 }
 
 $('primaryUrl').addEventListener('click', copyActiveUrl)
 $('copyUrlBtn').addEventListener('click', copyActiveUrl)
-
-$('copyDirectUrlBtn').addEventListener('click', async () => {
-  if (!currentState?.directKeyUrl) return
-  await copyToClipboard(currentState.directKeyUrl, '已复制带 Key 地址')
-})
 
 $('randomKeyBtn').addEventListener('click', () => {
   dirtyFields.delete('accessKey')

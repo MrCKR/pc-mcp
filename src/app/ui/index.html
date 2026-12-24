@@ -47,10 +47,9 @@
       <!-- Hero Card: Endpoint + Name + Key -->
       <section class="surface hero-card">
         <div class="endpoint-row">
-          <div id="primaryUrl" class="endpoint-url" title="点击复制地址">http://127.0.0.1:17880/mcp</div>
+          <div id="primaryUrl" class="endpoint-url" title="点击一键复制直连地址（已含 Key）">http://127.0.0.1:17880/mcp</div>
           <div class="endpoint-btns">
-            <button id="copyDirectUrlBtn" class="btn ghost sm" hidden title="复制免 OAuth 带密码 URL">带 Key</button>
-            <button id="copyUrlBtn" class="btn solid sm">复制</button>
+            <button id="copyUrlBtn" class="btn solid sm" title="一键复制带密码 Key 的直连地址">复制</button>
           </div>
         </div>
 
@@ -302,8 +301,8 @@
           <div class="guide-head">
             <span class="guide-name">客户端怎么填？</span>
           </div>
-          <p class="guide-desc"><strong>Gemini / Claude / ChatGPT 网页与手机端</strong>：点顶部「复制」填入 MCP URL，在弹出的授权页输入面板里的<strong>密码</strong>。</p>
-          <p class="guide-desc"><strong>Claude Code / 其他 HTTP 客户端</strong>：直接点「带 Key」复制免 OAuth 直连地址，或在请求头带 <code>Bearer 密码</code>。</p>
+          <p class="guide-desc"><strong>一键直连（全部客户端通用）</strong>：点顶部「复制」会自动复制<strong>已带密码 Key 的完整 URL</strong>（<code>?key=...</code>），粘贴到 Gemini / Claude / ChatGPT / Claude Code / Cursor / DSH 即可一步直连，无需二次复制密码。</p>
+          <p class="guide-desc">若个别客户端强制走 OAuth 网页弹窗，在授权页输入面板里的<strong>密码</strong>即可。</p>
         </div>
       </section>
     </main>

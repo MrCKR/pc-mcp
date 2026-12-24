@@ -145,9 +145,10 @@ export function createPcMcpRuntime({
     }
 
     const publicMcpUrl = publicBase ? `${publicBase}${settings.endpointPath}` : ''
-    const directKeyUrl = publicMcpUrl && settings.allowQueryKey
-      ? `${publicMcpUrl}?key=${encodeURIComponent(settings.accessKey)}`
-      : ''
+    const keySuffix = settings.allowQueryKey ? `?key=${encodeURIComponent(settings.accessKey)}` : ''
+    const localKeyUrl = `${localUrl}${keySuffix}`
+    const directKeyUrl = publicMcpUrl ? `${publicMcpUrl}${keySuffix}` : ''
+    const connectUrl = directKeyUrl || localKeyUrl
 
     const localClients = await inspectLocalClients()
     const tools = await listAllTools({ externalHub }).catch(() => CORE_TOOL_DEFINITIONS)
@@ -158,8 +159,10 @@ export function createPcMcpRuntime({
       serverError,
       actualPort,
       localUrl,
+      localKeyUrl,
       publicMcpUrl,
       directKeyUrl,
+      connectUrl,
       settings,
       tunnel: tun,
       tokens: store.listActiveTokens(),

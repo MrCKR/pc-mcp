@@ -1,6 +1,6 @@
 {
   "name": "pc-mcp",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Unrestricted, zero-friction PC control MCP server & Windows system-tray flyout app (with headless Linux daemon) for Gemini, Claude, ChatGPT, Cursor, and local AI clients.",
   "license": "MIT",
   "repository": {

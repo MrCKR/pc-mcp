@@ -1,6 +1,6 @@
 import { hostname } from 'node:os'
 
-export const APP_VERSION = '0.1.1'
+export const APP_VERSION = '0.1.2'
 export const DEFAULT_PORT = 17880
 export const DEFAULT_ENDPOINT_PATH = '/mcp'
 export const DEFAULT_INSTANCE_NAME = hostname() || '我的电脑'

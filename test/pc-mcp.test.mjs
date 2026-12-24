@@ -47,7 +47,7 @@ test('tunnel args isolate cloudflared from global ~/.cloudflared/config.yml 404 
 
   const cfgPath = ensureIsolatedCloudflaredConfig(dir)
   const quickArgs = buildTunnelArgs({ tunnelMode: 'quick', port: 17880 }, cfgPath)
-  assert.deepEqual(quickArgs, ['tunnel', '--config', cfgPath, '--no-autoupdate', '--url', 'http://127.0.0.1:17880'])
+  assert.deepEqual(quickArgs, ['tunnel', '--config', cfgPath, '--no-autoupdate', '--edge-ip-version', '4', '--protocol', 'http2', '--url', 'http://127.0.0.1:17880'])
 
   const namedArgs = buildTunnelArgs({ tunnelMode: 'named', tunnelName: 'my-tun', port: 17880 }, cfgPath)
   assert.equal(namedArgs[0], 'tunnel')
@@ -569,6 +569,8 @@ test('regression: cloudflared installer heals 0-byte corrupt files, fails over t
   })
   const base = `http://127.0.0.1:${snap.actualPort}`
   const key = snap.settings.accessKey
+  // One-click connectUrl includes ?key=<accessKey> right away!
+  assert.equal(snap.connectUrl, `${base}/mcp?key=${encodeURIComponent(key)}`)
 
   // Register client + GET /oauth/authorize -> POST wrong password -> POST right password from returned HTML!
   const reg = await (await fetch(`${base}/oauth/register`, {
