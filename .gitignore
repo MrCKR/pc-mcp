@@ -2,3 +2,10 @@ node_modules/
 dist/
 *.log
 .DS_Store
+/src/core/pc-mcp-capture.exe
+/src/app/pc-mcp-display.exe
+/src/app/vdd/
+/native/out/
+/target/
+/native/vendor/
+/.build-tools/

@@ -75,7 +75,16 @@ if (!window.pcMcp) {
 const $ = id => document.getElementById(id)
 
 let currentState = null
-let previewTab = null
+let preferredChannel = ''
+let revealKey = false
+let savingKey = false
+try { preferredChannel = window.localStorage.getItem('pc-mcp.channel') || '' } catch {}
+let showVirtual = false
+let selectedAdapter = ''
+let pendingPublic = null
+let pendingMode = ''
+let pendingMaster = null
+let pendingLan = null
 let manualNamedOpen = false
 let activeView = 'main' // 'main' | 'settings' | 'guide'
 let toastTimer = null
@@ -87,7 +96,7 @@ const MODE_NAMES = {
   named: 'Cloudflare',
   ngrok: 'ngrok',
   tailscale: 'Tailscale',
-  none: '未开启',
+  custom: '自定义反向代理',
 }
 
 function showToast(msg, isError = false) {
@@ -108,9 +117,10 @@ async function copyToClipboard(text, toastMsg) {
   }
 }
 
-async function callAction(payload, { successToast = '', clearDirtyIds = [], checkTunnelStart = false } = {}) {
+async function callAction(payload, { successToast = '', clearDirtyIds = [], checkTunnelStart = false, current = () => true } = {}) {
   try {
     const next = await window.pcMcp.invoke(payload)
+    if (!current()) return null
     if (next && next.settings) {
       for (const id of clearDirtyIds) dirtyFields.delete(id)
       // If Web Admin changed port on localhost/LAN, redirect cleanly to the new port!
@@ -134,7 +144,7 @@ async function callAction(payload, { successToast = '', clearDirtyIds = [], chec
     if (successToast) showToast(successToast)
     return next
   } catch (err) {
-    showToast(err?.message || String(err), true)
+    if (current()) showToast(err?.message || String(err), true)
     return null
   }
 }
@@ -154,6 +164,7 @@ async function runButtonAction(btn, payload, opts = {}) {
 }
 
 function setView(nextView) {
+  if (revealKey) setKeyVisibility(false)
   activeView = nextView
   $('viewMain').hidden = activeView !== 'main'
   $('viewSettings').hidden = activeView !== 'settings'
@@ -207,19 +218,49 @@ function extractHostname(urlStr) {
   try { return new URL(urlStr).hostname } catch { return '' }
 }
 
+function publicMode(settings) {
+  return pendingMode || pendingPublic?.mode || (settings.tunnelMode !== 'none' ? settings.tunnelMode : settings.preferredTunnelMode || 'quick')
+}
+
+function publicProvider(state) {
+  const mode = state.settings.tunnelMode
+  if (mode !== 'quick') return MODE_NAMES[mode] || ''
+  const host = extractHostname(state.publicMcpUrl)
+  if (/(?:^|\.)pinggy(?:-free)?\.(?:link|net)$/i.test(host)) return 'Pinggy'
+  if (host.endsWith('.trycloudflare.com')) return 'Cloudflare'
+  return '临时隧道'
+}
+
+function shutdownError(state) {
+  return state.tunnel.status === 'error' && state.tunnel.mode === 'none' && state.tunnel.error
+}
+
+function renderProxyHint() {
+  const port = Number($('proxyPort').value)
+  const valid = port !== currentState.settings.port && port && $('proxyPort').checkValidity()
+  $('proxyHint').textContent = valid
+    ? `反代上游请指向 http://127.0.0.1:${port}。关闭开关只停止此专用入口，不会停止外部代理。`
+    : '请填写不同于本机主端口的有效端口，避免对外暴露管理页面。'
+}
+
 function renderTabs(state) {
-  const activeMode = state.settings.tunnelMode || 'none'
-  if (!previewTab) previewTab = activeMode
-
-  for (const btn of document.querySelectorAll('.seg-btn')) {
-    const tab = btn.dataset.tab
-    btn.classList.toggle('active', tab === previewTab)
-    btn.classList.toggle('live', tab === activeMode && activeMode !== 'none' && state.tunnel.status === 'running')
-  }
-
-  for (const tab of ['quick', 'named', 'ngrok', 'tailscale', 'none']) {
-    const panel = $(`tab-${tab}`)
-    if (panel) panel.hidden = tab !== previewTab
+  for (const tab of document.querySelectorAll('[data-channel]')) {
+    const channel = tab.dataset.channel
+    const selected = channel === preferredChannel
+    const isLan = channel === 'lan'
+    const saved = isLan ? Boolean(state.settings.lanBinding) : state.settings.tunnelMode !== 'none'
+    const live = state.running && Boolean(isLan ? state.lanUrl : state.publicMcpUrl)
+    const changing = pendingMaster !== null || (isLan ? pendingLan !== null : pendingPublic !== null)
+    const paused = !state.settings.enabled && saved
+    const trouble = isLan ? state.lanError : state.proxyError || state.tunnel.error
+    const uncertain = !isLan && shutdownError(state)
+    tab.setAttribute('aria-selected', String(selected))
+    tab.tabIndex = selected ? 0 : -1
+    tab.classList.toggle('live', live && !changing && !uncertain)
+    tab.classList.toggle('pending', Boolean(uncertain) || changing || (saved && !live && !paused))
+    $(`${channel}Panel`).hidden = !selected
+    $(`${channel}TabState`).textContent = changing ? '切换中' : uncertain ? '请检查' : paused ? '已暂停' : live ? '已开启'
+      : !saved ? '已关闭' : trouble ? '异常' : '连接中'
   }
 }
 
@@ -228,13 +269,116 @@ function formatInstallLabel(installing, progress, busyPrefix = '安装中', idle
   return progress > 0 && progress < 100 ? `${busyPrefix} ${progress}%…` : `${busyPrefix}…`
 }
 
+function rememberChannel(channel) {
+  preferredChannel = channel
+  // Never store a URL or credential in browser storage.
+  try { window.localStorage.setItem('pc-mcp.channel', channel) } catch {}
+}
+
+function activeEndpoint() {
+  if (pendingMaster !== null || (preferredChannel === 'lan' ? pendingLan !== null : pendingPublic !== null)) return null
+  return currentState?.httpEndpoints.find(item => item.id === preferredChannel && item.url)
+}
+
+function renderConnection() {
+  const endpoint = activeEndpoint()
+  const { settings } = currentState
+  const slot = $(`${preferredChannel}Address`)
+  if (slot !== $('endpointBox').parentElement) slot.appendChild($('endpointBox'))
+  $('endpointBox').hidden = !endpoint
+  const direct = Boolean(endpoint?.directUrl)
+  const ready = Boolean(endpoint) && !savingKey
+  const display = $('primaryUrl')
+  display.textContent = !endpoint ? ''
+    : !direct ? endpoint.url : revealKey ? endpoint.directUrl : `${endpoint.url}?key=••••••••`
+  display.disabled = !ready
+  display.title = !endpoint ? '' : direct ? '点击复制完整直连地址（含密码）' : '点击复制纯地址（不含密码）'
+  $('copyUrlBtn').disabled = !ready || !direct
+  $('copyUrlBtn').title = settings.allowQueryKey ? '复制完整 URL，包含连接密码' : '已禁用 URL 密码，请复制 JSON 或纯地址'
+  $('copyPlainBtn').disabled = !endpoint
+  $('copyHttpJsonBtn').disabled = !ready
+  $('copyKeyBtn').disabled = savingKey
+  $('randomKeyBtn').disabled = savingKey || busyButtons.has($('randomKeyBtn'))
+  const stdio = $('localFormat').value === 'stdio'
+  $('localHint').textContent = stdio ? '通过本机进程连接，配置仅适用于当前电脑。' : '仅供本机使用，复制的 JSON 包含连接密码。'
+  $('copyJsonBtn').disabled = stdio ? !currentState.genericJsonSnippet : savingKey || !currentState.localUrl
+}
+
+function setKeyVisibility(visible) {
+  revealKey = visible
+  $('accessKey').type = visible ? 'text' : 'password'
+  const btn = $('showKeyBtn')
+  btn.title = visible ? '隐藏密码' : '显示密码'
+  btn.setAttribute('aria-label', btn.title)
+  btn.setAttribute('aria-pressed', String(visible))
+  if (currentState) renderConnection()
+}
+
+// Keep virtual adapters selectable, but avoid making a single physical NIC user
+// choose among container bridges and virtual switches on every launch.
+function isVirtualAdapter(item) {
+  return /^(vEthernet|VMware|VirtualBox|vboxnet|docker|br-[a-f0-9]+|virbr|veth|tun\d|tap\d|tailscale|utun|wg\d|WSL|Hyper-V|ZeroTier|Hamachi|FlClash)/i.test(item.name)
+}
+
+function renderLan({ settings, lanInterfaces = [], lanUrl, lanError, lanDenial, running }) {
+  const selected = settings.lanBinding
+  const customBind = settings.bindHost !== '127.0.0.1'
+  const select = $('lanInterface')
+  const btn = $('lanToggle')
+  const physical = lanInterfaces.filter(item => !isVirtualAdapter(item))
+  const canFilter = physical.length > 0 && physical.length < lanInterfaces.length
+  const visible = canFilter && !showVirtual && !(selected && isVirtualAdapter(selected)) ? physical : lanInterfaces
+  const choices = selected && !visible.some(item => JSON.stringify(item) === JSON.stringify(selected)) ? [selected] : visible
+  $('lanShowAll').hidden = Boolean(selected) || !canFilter
+  $('lanShowAll').textContent = showVirtual ? '隐藏虚拟网卡' : '全部网卡'
+  const signature = JSON.stringify(choices)
+  if (select.dataset.choices !== signature || select.dataset.mode !== String(Boolean(selected))) {
+    select.dataset.choices = signature
+    select.dataset.mode = String(Boolean(selected))
+    const options = choices.map(item => new Option(`${item.name} · ${item.address}`, JSON.stringify(item)))
+    if (!selected && choices.length > 1) options.unshift(new Option('请选择可信网卡', ''))
+    select.replaceChildren(...options)
+    if (selected) selectedAdapter = JSON.stringify(selected)
+    if (choices.length > 1 && options.some(option => option.value === selectedAdapter)) select.value = selectedAdapter
+  }
+  select.hidden = choices.length <= 1
+  $('lanSingle').hidden = !select.hidden
+  $('lanSingle').textContent = choices.length ? `${choices[0].name} · ${choices[0].address}` : '未找到可用的私网 IPv4'
+  $('lanSingle').title = $('lanSingle').textContent
+  const locked = !settings.enabled || pendingMaster !== null || pendingLan !== null
+  select.disabled = locked || customBind || Boolean(selected)
+  select.title = selected ? '关闭局域网后可更换网卡' : '选择要开放的网卡'
+  $('lanShowAll').disabled = locked
+  btn.checked = pendingLan ?? Boolean(selected)
+  btn.disabled = locked || (!selected && (!running || !select.value || customBind))
+  $('lanStatus').textContent = pendingLan !== null ? (pendingLan ? '正在开启…' : '正在关闭…') : !settings.enabled ? '已暂停'
+    : customBind ? '自定义监听' : lanUrl ? '正在监听' : !selected ? '已关闭' : '未连接'
+  $('lanHint').textContent = !selected && choices.length > 1 && !select.value ? '请选择一张可信网卡，再打开局域网开关。'
+    : selected && choices.length > 1 ? '关闭局域网后可更换网卡。HTTP 明文传输，仅限可信网络。'
+      : '私网跨网段可凭 Key 直连 · HTTP 明文传输，仅限可信网络。'
+  $('lanDenial').hidden = !lanDenial
+  if (lanDenial) {
+    const reason = lanDenial.code === 'lan_peer_denied' ? '来源不是私网 IPv4，请检查网络路由'
+      : lanDenial.code === 'lan_origin_denied' ? '拒绝跨站请求，请使用原生 MCP 客户端' : '监听配置已变更，请重新连接'
+    $('lanDenial').textContent = `${new Date(lanDenial.time).toLocaleTimeString('zh-CN', { hour12: false })} 拒绝 ${lanDenial.clientIp} · ${reason}`
+  }
+  const error = customBind ? `主服务正在使用 --bind ${settings.bindHost}，不受此开关控制。请先恢复 --bind 127.0.0.1。` : lanError
+  $('lanError').hidden = !error
+  $('lanError').textContent = error || ''
+}
+
 function render(state) {
-  const firstLoad = !currentState
   currentState = state
   const { settings, tunnel, running } = state
-  if (firstLoad) previewTab = settings.tunnelMode || 'none'
+  if (!['lan', 'public'].includes(preferredChannel)) {
+    preferredChannel = !settings.lanBinding && settings.tunnelMode !== 'none' ? 'public' : 'lan'
+  }
 
-  $('enabledToggle').checked = Boolean(settings.enabled)
+  $('enabledToggle').checked = pendingMaster ?? Boolean(settings.enabled)
+  $('enabledToggle').disabled = pendingMaster !== null
+  $('serviceNotice').hidden = running && pendingMaster === null
+  $('serviceNotice').textContent = pendingMaster !== null ? (pendingMaster ? '正在恢复服务…' : '正在暂停服务…')
+    : settings.enabled ? state.serverError || '本机服务未就绪' : '服务已暂停。恢复后会按原设置开启访问。'
   $('autoStartToggle').checked = Boolean(settings.autoStart)
   $('pinBtn').classList.toggle('active', Boolean(state.pinned))
 
@@ -243,73 +387,74 @@ function render(state) {
   dot.className = 'dot'
   badge.className = 'status-tag'
 
-  if (!running) {
-    badge.textContent = settings.enabled ? '异常' : '已停用'
-  } else if (state.publicMcpUrl) {
+  if (!running || pendingMaster !== null) {
+    badge.textContent = pendingMaster !== null ? '切换中' : settings.enabled ? '异常' : '已暂停'
+  } else if (state.publicMcpUrl || state.lanUrl) {
     dot.classList.add('online')
     badge.classList.add('online')
-    badge.textContent = '公网在线'
-  } else if (settings.tunnelMode !== 'none' && (tunnel.status === 'starting' || tunnel.installing || tunnel.installingNgrok)) {
-    dot.classList.add('local')
-    badge.textContent = tunnel.installing || tunnel.installingNgrok ? '下载组件' : '连接中'
+    badge.textContent = '服务运行中'
   } else {
     dot.classList.add('local')
-    badge.textContent = '仅本机'
+    badge.textContent = settings.bindHost === '127.0.0.1' ? '仅本机' : '自定义监听'
   }
 
-  setIfClean('instanceName', settings.instanceName)
+  $('profileName').textContent = settings.instanceName
   setIfClean('accessKey', settings.accessKey)
   setIfClean('publicUrl', settings.publicUrl)
   setIfClean('oneClickHostname', extractHostname(settings.publicUrl))
   setIfClean('customPublicUrl', settings.customPublicUrl || '')
+  setIfClean('proxyPort', settings.proxyPort || 17881)
   setIfClean('tunnelName', settings.tunnelName)
   setIfClean('ngrokAuthToken', settings.ngrokAuthToken)
   setIfClean('ngrokDomain', settings.ngrokDomain)
   setIfClean('portInput', settings.port)
   setIfClean('endpointPath', settings.endpointPath)
-  setIfClean('customInstructions', settings.customInstructions)
   setIfClean('externalMcpsInput', formatExternalMcps(settings.externalMcps))
 
   renderTabs(state)
+  renderLan(state)
+  renderConnection()
 
-  // Endpoint bar (displays & copies full 1-click URL with ?key= included!)
-  const isAllocating = running && settings.tunnelMode !== 'none' && !state.publicMcpUrl && (tunnel.status === 'starting' || tunnel.installing || tunnel.installingNgrok)
-  const targetCopyUrl = state.connectUrl || state.directKeyUrl || state.publicMcpUrl || state.localKeyUrl || state.localUrl
-  const displayUrl = isAllocating ? '正在准备公网地址…' : targetCopyUrl
-  $('primaryUrl').textContent = displayUrl
-  $('primaryUrl').title = isAllocating ? '正在准备公网地址，点击可先复制本机带 Key 地址' : `${targetCopyUrl}（点击一键复制）`
+  const mode = publicMode(settings)
+  const on = settings.tunnelMode !== 'none'
+  const wantOn = pendingPublic ? pendingPublic.enable : on
+  const locked = !settings.enabled || pendingMaster !== null || Boolean(pendingMode) || busyButtons.has($('oneClickNamedBtn'))
+  const provider = publicProvider(state)
+  const status = $('tunnelStateText')
+  $('publicToggle').checked = wantOn
+  $('publicToggle').disabled = locked || (!wantOn && (!running || pendingPublic !== null))
+  $('publicMode').value = mode
+  $('publicMode').disabled = locked || wantOn || pendingPublic !== null
+  $('publicSetup').disabled = locked || pendingPublic !== null
+  $('publicSetup').hidden = wantOn || !settings.enabled
+  for (const key of Object.keys(MODE_NAMES)) $(`tab-${key}`).hidden = mode !== key
+  if (shutdownError(state)) status.textContent = '关闭未确认'
+  else if (!settings.enabled) status.textContent = '已暂停'
+  else if (pendingPublic && !wantOn) status.textContent = '正在关闭…'
+  else if (!wantOn) status.textContent = '已关闭'
+  else if (tunnel.installing) status.textContent = formatInstallLabel(true, tunnel.installProgress, '下载组件')
+  else if (tunnel.installingNgrok) status.textContent = formatInstallLabel(true, tunnel.ngrokInstallProgress, '下载 ngrok')
+  else if (pendingPublic) status.textContent = '正在连接…'
+  else if (state.publicMcpUrl) status.textContent = mode === 'custom' ? '反代入口已开启' : `${provider} · 已连通`
+  else status.textContent = state.proxyError || tunnel.error || tunnel.status === 'error' ? '连接失败' : '正在连接…'
 
-  // Tunnel section subtitle
-  if (!settings.enabled) {
-    $('tunnelStateText').textContent = '服务已暂停'
-  } else if (tunnel.installing) {
-    $('tunnelStateText').textContent = formatInstallLabel(true, tunnel.installProgress, '下载 cloudflared')
-  } else if (tunnel.installingNgrok) {
-    $('tunnelStateText').textContent = formatInstallLabel(true, tunnel.ngrokInstallProgress, '下载 ngrok')
-  } else if (settings.tunnelMode === 'none') {
-    $('tunnelStateText').textContent = (settings.customPublicUrl || settings.publicUrl) ? '外部反代' : '已关闭'
-  } else {
-    const stateMap = { running: '已连通', starting: '连接中…', error: '异常', stopped: '未启动' }
-    $('tunnelStateText').textContent = `${MODE_NAMES[settings.tunnelMode]} · ${stateMap[tunnel.status] || tunnel.status}`
-  }
-
-  // Tab: Quick
-  const isQuickRunning = settings.tunnelMode === 'quick' && tunnel.status === 'running'
-  if (tunnel.installing) {
-    $('quickStateHint').textContent = formatInstallLabel(true, tunnel.installProgress, '正在下载组件')
-  } else if (!tunnel.binaryInstalled) {
-    $('quickStateHint').textContent = '首次使用需下载组件（自动加速）'
-  } else {
-    $('quickStateHint').textContent = isQuickRunning ? '当前生效中' : '免配置随机域名'
-  }
+  const reconnect = $('reconnectBtn')
+  reconnect.hidden = !on || !running || mode === 'custom' || pendingPublic !== null
+  reconnect.disabled = locked || busyButtons.has(reconnect) || tunnel.status === 'starting'
+  reconnect.textContent = state.publicMcpUrl && mode === 'quick' ? '更换地址' : '重连'
+  $('proxyHint').hidden = mode !== 'custom'
+  renderProxyHint()
+  const hint = $('publicHint')
+  hint.textContent = !settings.enabled ? '' : wantOn
+    ? '关闭公网后可更换穿透方式，不影响局域网。'
+    : mode === 'named' && !manualNamedOpen && (!settings.publicUrl || !(settings.tunnelName || settings.tunnelToken))
+      ? '先绑定域名或填写已有隧道，再打开公网开关。' : '打开开关即可启用公网访问，请妥善保管连接密码。'
+  hint.hidden = !hint.textContent
+  $('quickStateHint').textContent = '优先 Cloudflare，失败时尝试 Pinggy。'
   const quickInstallBtn = $('quickInstallBtn')
   quickInstallBtn.hidden = Boolean(tunnel.binaryInstalled)
   quickInstallBtn.disabled = Boolean(tunnel.installing) || busyButtons.has(quickInstallBtn)
   quickInstallBtn.textContent = formatInstallLabel(tunnel.installing, tunnel.installProgress, '安装中', '安装组件')
-
-  const activateQuickBtn = $('activateQuickBtn')
-  activateQuickBtn.disabled = Boolean(tunnel.installing) || busyButtons.has(activateQuickBtn)
-  activateQuickBtn.textContent = isQuickRunning ? '换新地址' : '开启'
 
   // Tab: Cloudflare Named
   const cfReady = Boolean(tunnel.binaryInstalled && tunnel.authenticated)
@@ -360,55 +505,19 @@ function render(state) {
     $('openTsDownloadBtn').hidden = true
   }
 
-  const errMsg = state.serverError || tunnel.error || tunnel.loginError
+  const errMsg = shutdownError(state) || (settings.enabled && (on ? (mode === 'custom' ? state.proxyError : tunnel.error) : mode === 'named' && tunnel.loginError))
   $('tunnelError').hidden = !errMsg
   $('tunnelError').textContent = errMsg || ''
   $('settingsError').hidden = !state.serverError
   $('settingsError').textContent = state.serverError || ''
 
-  // Local client chips
-  const clientList = $('clientList')
-  clientList.innerHTML = ''
-  const shortNames = {
-    'claude-desktop': 'Claude',
-    cursor: 'Cursor',
-    windsurf: 'Windsurf',
-    'claude-code': 'Claude Code',
-    codex: 'Codex',
-  }
-  for (const c of state.localClients || []) {
-    const chip = document.createElement('button')
-    chip.type = 'button'
-    chip.className = `chip${c.configured ? ' active' : ''}${!c.detected && !c.configured ? ' undetected' : ''}`
-    chip.title = c.configured
-      ? `已接入 ${c.name}（点击移除）`
-      : (c.detected ? `一键写入 ${c.name}` : `未检测到 ${c.name}（点击可预写配置）`)
-    const mark = document.createElement('span')
-    mark.className = 'chip-mark'
-    mark.textContent = c.configured ? '✓' : '+'
-    const label = document.createElement('span')
-    label.textContent = shortNames[c.id] || c.name
-    chip.append(mark, label)
-    chip.addEventListener('click', () => {
-      void runButtonAction(chip, {
-        action: c.configured ? 'remove_client' : 'inject_client',
-        clientId: c.id,
-      }, {
-        successToast: c.configured ? `已移除 ${shortNames[c.id] || c.name}` : `已写入 ${shortNames[c.id] || c.name}`,
-      })
-    })
-    clientList.appendChild(chip)
-  }
-
   // Settings & Footer
+  $('appVersion').textContent = state.appVersion ? `v${state.appVersion}` : ''
   $('toolCountBadge').textContent = `${state.toolCount} 工具`
-  $('tokenCountText').textContent = `已授权设备：${(state.tokens || []).length}`
+  $('tokenCountText').textContent = `OAuth 授权：${(state.tokens || []).length}`
 
   const audits = state.auditLog || []
-  const latest = audits[0]
-  $('footStatus').textContent = latest
-    ? `${latest.ok ? '✓' : '✗'} ${latest.tool} · ${latest.durationMs}ms`
-    : state.localUrl.replace(/^http:\/\//, '')
+  $('footStatus').textContent = `${state.toolCount} 个工具  ·  v${state.appVersion}`
 
   const auditList = $('auditList')
   auditList.innerHTML = ''
@@ -423,8 +532,21 @@ function render(state) {
       item.className = 'audit-row'
       const time = new Date(a.time).toLocaleTimeString('zh-CN', { hour12: false })
       const left = document.createElement('span')
-      left.className = a.ok ? '' : 'err'
-      left.textContent = `${time}  ${a.tool}`
+      left.className = 'audit-info'
+      const tool = document.createElement('span')
+      tool.className = a.ok ? 'truncate' : 'truncate err'
+      tool.textContent = `${time}  ${a.ok ? '✓' : '✗'} ${a.tool}${a.jobId ? ` · ${a.jobId}` : ''}`
+      tool.title = tool.textContent
+      const details = document.createElement('span')
+      details.className = 'muted truncate'
+      const source = a.source || {}
+      const channel = { lan: '局域网', public: '公网', local: '本机', http: 'HTTP' }[source.connection]
+      const version = source.version ? ` ${source.version}` : ''
+      const client = `${source.client || a.client || '未知客户端'}${version}`
+      const tag = source.session ? `#${source.session}` : '无会话标识'
+      details.textContent = [channel, tag, client, source.ip].filter(Boolean).join(' · ')
+      details.title = [client, channel, source.transport?.toUpperCase(), source.ip, tag].filter(Boolean).join(' · ')
+      left.append(tool, details)
       const right = document.createElement('span')
       right.className = 'muted'
       right.textContent = `${a.durationMs}ms`
@@ -434,9 +556,71 @@ function render(state) {
   }
 }
 
+// Keep this view independent of periodic status snapshots and Web console polling.
+let checkedRelease = null
+function updateMessage(text, error = false) {
+  $('updateRow').hidden = false
+  $('updateMessage').className = error ? 'err-line flex-1' : 'muted flex-1'
+  $('updateMessage').textContent = text
+}
+
+$('releasePageBtn').addEventListener('click', () => {
+  void window.pcMcp.invoke({ action: 'open_external', url: checkedRelease?.page || 'https://github.com/MrCKR/pc-mcp/releases/latest' })
+})
+
+$('checkUpdateBtn').addEventListener('click', async () => {
+  $('checkUpdateBtn').disabled = true
+  $('downloadUpdateBtn').hidden = true
+  checkedRelease = null
+  updateMessage('正在检查 GitHub 稳定版…')
+  try {
+    checkedRelease = await window.pcMcp.invoke({ action: 'check_update' })
+    if (!checkedRelease) return
+    const { version, available, downloadUrl } = checkedRelease
+    if (!available) updateMessage(`暂无可用更新 · 最新稳定版 v${version}`)
+    else if (downloadUrl) {
+      updateMessage(`发现 v${version} · 下载到浏览器所在设备，不重启服务。`)
+      $('downloadUpdateBtn').hidden = false
+    } else updateMessage(`发现 v${version}，请前往发布页手动更新。`)
+  } catch (err) {
+    updateMessage(`检查失败：${err.message || err}`, true)
+  } finally {
+    $('checkUpdateBtn').disabled = false
+  }
+})
+
+$('downloadUpdateBtn').addEventListener('click', () => {
+  const { available, version, downloadUrl } = checkedRelease || {}
+  if (!available || !/^\d+\.\d+\.\d+$/.test(version)) return
+  const base = `https://github.com/MrCKR/pc-mcp/releases/download/v${version}/`
+  if (![`${base}PC-MCP-${version}-x64.exe`, `${base}pc-mcp-${version}-linux-x86_64`].includes(downloadUrl)) return
+  void window.pcMcp.invoke({ action: 'open_external', url: downloadUrl })
+})
+
 // Header & view toggles
-$('enabledToggle').addEventListener('change', e => {
-  void callAction({ action: 'toggle_enabled', enabled: e.target.checked })
+$('lanInterface').addEventListener('change', e => {
+  selectedAdapter = e.target.value
+  renderLan(currentState)
+})
+$('lanShowAll').addEventListener('click', () => {
+  showVirtual = !showVirtual
+  selectedAdapter = ''
+  renderLan(currentState)
+})
+$('lanToggle').addEventListener('change', async e => {
+  pendingLan = e.target.checked
+  const lanBinding = pendingLan ? JSON.parse($('lanInterface').value) : null
+  render(currentState)
+  await callAction({ action: 'save_settings', settings: { lanBinding } })
+  pendingLan = null
+  render(currentState)
+})
+$('enabledToggle').addEventListener('change', async e => {
+  pendingMaster = e.target.checked
+  render(currentState)
+  await callAction({ action: 'toggle_enabled', enabled: pendingMaster })
+  pendingMaster = null
+  render(currentState)
 })
 
 $('settingsBtn').addEventListener('click', () => setView(activeView === 'settings' ? 'main' : 'settings'))
@@ -473,13 +657,71 @@ $('autoStartToggle').addEventListener('change', async e => {
   }
 })
 
-// Preview-only tab selection
-for (const btn of document.querySelectorAll('.seg-btn')) {
-  btn.addEventListener('click', () => {
-    previewTab = btn.dataset.tab
-    if (currentState) renderTabs(currentState)
-  })
+$('publicMode').addEventListener('change', async e => {
+  if (!currentState || currentState.settings.tunnelMode !== 'none') return
+  pendingMode = e.target.value
+  render(currentState)
+  await callAction({ action: 'save_settings', settings: { preferredTunnelMode: pendingMode } })
+  pendingMode = ''
+  render(currentState)
+})
+
+function publicOptions(mode) {
+  const settings = { tunnelMode: mode, preferredTunnelMode: mode }
+  if (mode === 'named') {
+    if (manualNamedOpen) {
+      settings.publicUrl = $('publicUrl').value.trim()
+      settings.tunnelName = $('tunnelName').value.trim()
+      if (!settings.publicUrl || !settings.tunnelName) throw new Error('请填写域名地址和 Tunnel ID 或 Token。')
+      if (settings.tunnelName !== currentState.settings.tunnelName) settings.tunnelToken = ''
+    } else {
+      const saved = currentState.settings
+      if (!saved.publicUrl || !(saved.tunnelName || saved.tunnelToken) || $('oneClickHostname').value.trim() !== extractHostname(saved.publicUrl)) {
+        throw new Error('请先绑定域名，或使用手动配置。')
+      }
+    }
+  } else if (mode === 'ngrok') {
+    settings.ngrokAuthToken = $('ngrokAuthToken').value.trim()
+    settings.ngrokDomain = $('ngrokDomain').value.trim()
+    if (!settings.ngrokAuthToken) throw new Error('请先填写 ngrok Authtoken。')
+  } else if (mode === 'custom') {
+    settings.customPublicUrl = $('customPublicUrl').value.trim()
+    settings.proxyPort = Number($('proxyPort').value)
+    if (!settings.customPublicUrl || !$('proxyPort').value || !$('proxyPort').checkValidity()) throw new Error('请填写外部反代地址和有效的专用端口。')
+    if (settings.proxyPort === currentState.settings.port) throw new Error('反代专用端口不能与本机端口相同。')
+  }
+  return settings
 }
+
+$('publicToggle').addEventListener('change', async e => {
+  const enable = e.target.checked
+  const mode = $('publicMode').value
+  let settings
+  try {
+    settings = enable ? publicOptions(mode) : { tunnelMode: 'none', preferredTunnelMode: mode }
+  } catch (err) {
+    e.target.checked = false
+    showToast(err.message, true)
+    return
+  }
+  // A stop can supersede a slow download/start. Ignore that start's late response.
+  const request = { enable, mode }
+  pendingPublic = request
+  render(currentState)
+  const savedFields = enable ? Object.keys(settings) : []
+  if (enable && mode === 'named') savedFields.push('oneClickHostname')
+  const next = await callAction({ action: 'save_settings', settings }, {
+    clearDirtyIds: savedFields, checkTunnelStart: enable, current: () => pendingPublic === request,
+  })
+  if (pendingPublic !== request) return
+  pendingPublic = null
+  if (!next) await callAction({ action: 'status' })
+  render(currentState)
+})
+$('proxyPort').addEventListener('input', renderProxyHint)
+$('reconnectBtn').addEventListener('click', () => {
+  void runButtonAction($('reconnectBtn'), { action: 'tunnel_reconnect' }, { checkTunnelStart: true })
+})
 
 $('toggleManualNamedBtn').addEventListener('click', () => {
   manualNamedOpen = true
@@ -491,40 +733,127 @@ $('backOneClickBtn').addEventListener('click', () => {
   if (currentState) render(currentState)
 })
 
-// Auto-save inline credentials (revert input value if validation fails)
-for (const id of ['instanceName', 'accessKey']) {
-  const el = $(id)
-  el.addEventListener('input', () => dirtyFields.add(id))
-  el.addEventListener('change', async () => {
-    dirtyFields.delete(id)
-    const res = await callAction({ action: 'save_settings', settings: { [id]: el.value } }, { successToast: '已保存' })
-    if (!res && currentState) {
-      el.value = currentState.settings[id] ?? ''
-    }
-  })
+$('accessKey').addEventListener('input', () => dirtyFields.add('accessKey'))
+$('accessKey').addEventListener('change', async () => {
+  dirtyFields.delete('accessKey')
+  savingKey = true
+  setKeyVisibility(false)
+  const res = await callAction({ action: 'save_settings', settings: { accessKey: $('accessKey').value } }, { successToast: '已保存' })
+  if (!res && currentState) $('accessKey').value = currentState.settings.accessKey ?? ''
+  savingKey = false
+  renderConnection()
+})
+
+const profileLimits = { instanceName: 64, description: 500, customInstructions: 4000 }
+const profileFields = Object.keys(profileLimits)
+let originalProfile = {}
+function updateProfileCounts() {
+  for (const id of profileFields) {
+    const count = Array.from($(id).value).length
+    const over = count > profileLimits[id]
+    $(id + 'Count').textContent = `${count} / ${profileLimits[id]}`
+    $(id + 'Count').classList.toggle('invalid', over)
+    $(id).setCustomValidity(over ? `最多 ${profileLimits[id]} 个字符` : '')
+  }
+  $('profileHint').textContent = '请勿填写密码或密钥'
+  $('profileHint').classList.remove('invalid')
 }
+function openProfile() {
+  if (!currentState) return
+  if (revealKey) setKeyVisibility(false)
+  for (const id of profileFields) {
+    $(id).value = currentState.settings[id] ?? ''
+    originalProfile[id] = $(id).value
+  }
+  updateProfileCounts()
+  $('profileDialog').showModal()
+  $('instanceName').focus()
+}
+for (const id of ['editProfile', 'editProfileSettings']) $(id).addEventListener('click', openProfile)
+for (const id of ['closeProfile', 'cancelProfile']) $(id).addEventListener('click', () => $('profileDialog').close())
+$('profileDialog').addEventListener('cancel', event => { if ($('saveProfile').disabled) event.preventDefault() })
+$('profileForm').addEventListener('input', updateProfileCounts)
+$('profileForm').addEventListener('submit', async event => {
+  event.preventDefault()
+  if (!currentState || $('saveProfile').disabled) return
+  if (!$('instanceName').value.trim()) {
+    $('instanceName').focus()
+    $('profileHint').textContent = '请输入名称'
+    $('profileHint').classList.add('invalid')
+    return
+  }
+  const changed = profileFields.filter(id => $(id).value !== originalProfile[id])
+  if (!changed.length) return $('profileDialog').close()
+  const settings = Object.fromEntries(changed.map(id => [id, $(id).value]))
+  const controls = [...$('profileForm').elements]
+  for (const el of controls) el.disabled = true
+  try {
+    const next = await window.pcMcp.invoke({ action: 'save_settings', settings })
+    if (!next?.settings) throw new Error('未收到保存结果')
+    render(next)
+    $('profileDialog').close()
+    showToast('已保存，客户端重连后生效')
+  } catch (err) {
+    $('profileHint').textContent = err.message || '保存失败，请重试'
+    $('profileHint').classList.add('invalid')
+  } finally {
+    for (const el of controls) el.disabled = false
+  }
+})
 
 // Keep dirty protection across focus changes until the form is actually submitted!
-for (const id of ['oneClickHostname', 'publicUrl', 'tunnelName', 'ngrokAuthToken', 'ngrokDomain', 'customPublicUrl', 'portInput', 'endpointPath', 'customInstructions', 'externalMcpsInput']) {
+for (const id of ['oneClickHostname', 'publicUrl', 'tunnelName', 'ngrokAuthToken', 'ngrokDomain', 'customPublicUrl', 'proxyPort', 'portInput', 'endpointPath', 'externalMcpsInput']) {
   const el = $(id)
   if (!el) continue
   el.addEventListener('input', () => dirtyFields.add(id))
 }
 
-// Copy actions (1-click copies URL + ?key= together!)
-const copyActiveUrl = async () => {
-  if (!currentState) return
-  const target = currentState.connectUrl || currentState.directKeyUrl || currentState.publicMcpUrl || currentState.localKeyUrl || currentState.localUrl
-  const label = currentState.publicMcpUrl ? '已复制公网直连地址（含 Key）' : '已复制本机直连地址（含 Key）'
-  await copyToClipboard(target, label)
+for (const btn of document.querySelectorAll('[data-channel]')) {
+  btn.addEventListener('click', () => {
+    rememberChannel(btn.dataset.channel)
+    if (!currentState) return
+    renderTabs(currentState)
+    renderConnection()
+  })
+  btn.addEventListener('keydown', e => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return
+    e.preventDefault()
+    const next = e.key === 'Home' ? 'lan' : e.key === 'End' ? 'public' : btn.dataset.channel === 'lan' ? 'public' : 'lan'
+    $(`${next}Tab`).focus()
+    $(`${next}Tab`).click()
+  })
 }
 
-$('primaryUrl').addEventListener('click', copyActiveUrl)
-$('copyUrlBtn').addEventListener('click', copyActiveUrl)
+$('showKeyBtn').addEventListener('click', () => setKeyVisibility(!revealKey))
+window.addEventListener('blur', () => { if (revealKey) setKeyVisibility(false) })
+document.addEventListener('visibilitychange', () => { if (document.hidden && revealKey) setKeyVisibility(false) })
 
-$('randomKeyBtn').addEventListener('click', () => {
+function copyEndpoint(mode, item = activeEndpoint()) {
+  if (!item) return
+  const { label, url, directUrl } = item
+  if (mode === 'json') {
+    const headers = { Authorization: `Bearer ${currentState.settings.accessKey}` }
+    const json = { mcpServers: { 'pc-mcp': { type: 'http', url, headers } } }
+    void copyToClipboard(JSON.stringify(json, null, 2), `已复制${label} HTTP 配置（含密码）`)
+  } else if (mode === 'direct' && directUrl) {
+    void copyToClipboard(directUrl, `已复制${label}直连地址（含密码）`)
+  } else {
+    void copyToClipboard(url, `已复制${label}纯地址（不含密码）`)
+  }
+}
+
+$('primaryUrl').addEventListener('click', () => copyEndpoint('direct'))
+$('copyUrlBtn').addEventListener('click', () => copyEndpoint('direct'))
+$('copyPlainBtn').addEventListener('click', () => copyEndpoint('plain'))
+$('copyHttpJsonBtn').addEventListener('click', () => copyEndpoint('json'))
+
+$('randomKeyBtn').addEventListener('click', async () => {
   dirtyFields.delete('accessKey')
-  void runButtonAction($('randomKeyBtn'), { action: 'regenerate_key' }, { successToast: '密码已更新' })
+  savingKey = true
+  setKeyVisibility(false)
+  await runButtonAction($('randomKeyBtn'), { action: 'regenerate_key' }, { successToast: '密码已更新' })
+  savingKey = false
+  renderConnection()
 })
 
 $('copyKeyBtn').addEventListener('click', async () => {
@@ -536,21 +865,6 @@ $('copyKeyBtn').addEventListener('click', async () => {
 $('quickInstallBtn').addEventListener('click', () => {
   showToast('正在下载 cloudflared…')
   void runButtonAction($('quickInstallBtn'), { action: 'tunnel_install' }, { successToast: '组件安装完成' })
-})
-
-$('activateQuickBtn').addEventListener('click', () => {
-  previewTab = 'quick'
-  const needInstall = !currentState?.tunnel?.binaryInstalled
-  const alreadyQuick = currentState?.settings?.tunnelMode === 'quick' && currentState?.tunnel?.status === 'running'
-  if (needInstall) showToast('正在自动下载组件并开启…')
-  void runButtonAction($('activateQuickBtn'), {
-    action: 'save_settings',
-    settings: { tunnelMode: 'quick' },
-    forceTunnelRestart: true,
-  }, {
-    successToast: alreadyQuick ? '正在更换地址…' : '已开启临时穿透',
-    checkTunnelStart: true,
-  })
 })
 
 $('installCfBtn').addEventListener('click', () => {
@@ -585,34 +899,16 @@ $('oneClickNamedBtn').addEventListener('click', () => {
     showToast('请填写子域名', true)
     return
   }
-  previewTab = 'named'
   showToast('正在绑定域名…')
   void runButtonAction($('oneClickNamedBtn'), {
     action: 'tunnel_setup_named',
+    activate: false,
     hostname,
   }, {
-    successToast: '域名已固定并启动',
+    successToast: '域名已绑定，打开公网开关即可使用',
     clearDirtyIds: ['oneClickHostname', 'publicUrl', 'tunnelName'],
-    checkTunnelStart: true,
   })
-})
-
-$('applyManualNamedBtn').addEventListener('click', () => {
-  previewTab = 'named'
-  void runButtonAction($('applyManualNamedBtn'), {
-    action: 'save_settings',
-    settings: {
-      tunnelMode: 'named',
-      publicUrl: $('publicUrl').value.trim(),
-      tunnelName: $('tunnelName').value.trim(),
-      tunnelToken: '',
-    },
-    forceTunnelRestart: true,
-  }, {
-    successToast: '已启用',
-    clearDirtyIds: ['publicUrl', 'tunnelName', 'oneClickHostname'],
-    checkTunnelStart: true,
-  })
+  render(currentState)
 })
 
 $('installNgrokBtn').addEventListener('click', () => {
@@ -624,59 +920,18 @@ $('openNgrokDashBtn').addEventListener('click', () => {
   void window.pcMcp.invoke({ action: 'open_external', url: 'https://dashboard.ngrok.com/domains' })
 })
 
-$('activateNgrokBtn').addEventListener('click', () => {
-  previewTab = 'ngrok'
-  if (!currentState?.tunnel?.ngrokInstalled) {
-    showToast('正在自动下载 ngrok 并启用…')
-  }
-  void runButtonAction($('activateNgrokBtn'), {
-    action: 'save_settings',
-    settings: {
-      tunnelMode: 'ngrok',
-      ngrokAuthToken: $('ngrokAuthToken').value.trim(),
-      ngrokDomain: $('ngrokDomain').value.trim(),
-    },
-    forceTunnelRestart: true,
-  }, {
-    successToast: '已启动 ngrok',
-    clearDirtyIds: ['ngrokAuthToken', 'ngrokDomain'],
-    checkTunnelStart: true,
-  })
-})
-
 $('openTsDownloadBtn').addEventListener('click', () => {
   void window.pcMcp.invoke({ action: 'open_external', url: 'https://tailscale.com/download' })
 })
 
-$('activateTsBtn').addEventListener('click', () => {
-  previewTab = 'tailscale'
-  void runButtonAction($('activateTsBtn'), {
-    action: 'save_settings',
-    settings: { tunnelMode: 'tailscale' },
-    forceTunnelRestart: true,
-  }, {
-    successToast: '已启动 Tailscale Funnel',
-    checkTunnelStart: true,
-  })
-})
-
-$('activateNoneBtn').addEventListener('click', () => {
-  previewTab = 'none'
-  void runButtonAction($('activateNoneBtn'), {
-    action: 'save_settings',
-    settings: {
-      tunnelMode: 'none',
-      customPublicUrl: $('customPublicUrl').value.trim(),
-    },
-  }, {
-    successToast: '已应用',
-    clearDirtyIds: ['customPublicUrl'],
-  })
-})
-
+$('localFormat').addEventListener('change', () => { if (currentState) renderConnection() })
 $('copyJsonBtn').addEventListener('click', async () => {
-  if (!currentState?.genericJsonSnippet) return
-  await copyToClipboard(currentState.genericJsonSnippet, '已复制 JSON')
+  if (!currentState) return
+  if ($('localFormat').value === 'stdio') {
+    await copyToClipboard(currentState.genericJsonSnippet, '已复制本机 stdio 配置')
+  } else {
+    copyEndpoint('json', { label: '本机', url: currentState.localUrl })
+  }
 })
 
 $('saveAdvBtn').addEventListener('click', () => {
@@ -685,18 +940,35 @@ $('saveAdvBtn').addEventListener('click', () => {
     settings: {
       port: Number($('portInput').value),
       endpointPath: $('endpointPath').value,
-      customInstructions: $('customInstructions').value,
       externalMcps: parseExternalMcps($('externalMcpsInput').value, currentState?.settings?.externalMcps),
     },
   }, {
     successToast: '已保存',
-    clearDirtyIds: ['portInput', 'endpointPath', 'customInstructions', 'externalMcpsInput'],
+    clearDirtyIds: ['portInput', 'endpointPath', 'externalMcpsInput'],
   })
 })
 
 $('revokeAllBtn').addEventListener('click', () => {
   void runButtonAction($('revokeAllBtn'), { action: 'revoke_all_tokens' }, { successToast: '已清空授权' })
 })
+
+// Measure intrinsic content, not the current window height. This also lets a
+// previously tall flyout shrink after switching tabs or stopping an endpoint.
+if (!IS_WEB_CONSOLE) {
+  const resize = new ResizeObserver(() => {
+    const view = document.querySelector('.view:not([hidden])')
+    if (!view) return
+    const children = [...view.children].filter(el => !el.hidden)
+    const style = getComputedStyle(view)
+    const height = children.reduce((total, el) => total + el.getBoundingClientRect().height, 0)
+      + parseFloat(style.rowGap) * Math.max(0, children.length - 1)
+      + parseFloat(style.paddingTop) + parseFloat(style.paddingBottom)
+      + document.querySelector('.topbar').offsetHeight + document.querySelector('.footbar').offsetHeight + 2
+    void window.pcMcp.invoke({ action: 'resize_panel', height })
+  })
+  for (const el of document.querySelectorAll('.view > *')) resize.observe(el)
+  window.addEventListener('pagehide', () => resize.disconnect())
+}
 
 const stopStateSub = window.pcMcp.onState(state => render(state))
 window.addEventListener('pagehide', () => {

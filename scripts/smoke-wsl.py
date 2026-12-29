@@ -1,0 +1,35 @@
+"""Run a trusted Linux release or unit test binary in a throwaway WSL directory."""
+import argparse
+import hashlib
+import io
+from pathlib import Path
+import subprocess
+import tarfile
+
+parser = argparse.ArgumentParser()
+parser.add_argument('distro')
+parser.add_argument('binary', type=Path)
+parser.add_argument('--unit', action='store_true')
+args = parser.parse_args()
+binary = args.binary.read_bytes()
+if binary[:4] != b'\x7fELF':
+    parser.error('Expected a Linux ELF binary')
+payload = io.BytesIO()
+with tarfile.open(mode='w', fileobj=payload, format=tarfile.GNU_FORMAT) as archive:
+    archive.add(args.binary, arcname='pc-mcp')
+    archive.add(Path(__file__).resolve().parents[1] / 'test' / 'native-smoke.py', arcname='smoke.py')
+script = '''set -eu
+d=$(mktemp -d /tmp/pc-mcp-smoke.XXXXXXXX)
+case "$d" in /tmp/pc-mcp-smoke.????????) ;; *) exit 99;; esac
+cd "$d"
+trap 'cd /; rm -rf -- "$d"' EXIT
+tar -xf -
+echo "%s  pc-mcp" | sha256sum -c -
+chmod 700 pc-mcp
+export HOME="$d" PC_MCP_DATA_DIR="$d/user" TMPDIR="$d" SHELL=/bin/sh
+''' % hashlib.sha256(binary).hexdigest()
+script += ('timeout 90 ./pc-mcp --test-threads=2' if args.unit else
+           './pc-mcp --version; timeout 90 python3 -I -B smoke.py ./pc-mcp')
+process = subprocess.run(['wsl.exe', '-d', args.distro, '--exec', '/bin/sh', '-c', script],
+                         input=payload.getvalue(), timeout=115)
+raise SystemExit(process.returncode)

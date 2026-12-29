@@ -17,8 +17,8 @@
         <span id="statusBadge" class="status-tag">启动中</span>
       </div>
       <div class="top-actions">
-        <label class="switch" title="服务开关">
-          <input id="enabledToggle" type="checkbox" checked>
+        <label class="switch" title="暂停或恢复全部 MCP 服务">
+          <input id="enabledToggle" type="checkbox" role="switch" aria-label="MCP 服务总开关" disabled>
           <span class="slider"></span>
         </label>
         <button id="settingsBtn" class="icon-btn" title="设置与记录" aria-label="设置">
@@ -44,26 +44,24 @@
 
     <!-- MAIN VIEW -->
     <main id="viewMain" class="view">
-      <!-- Hero Card: Endpoint + Name + Key -->
-      <section class="surface hero-card">
-        <div class="endpoint-row">
-          <div id="primaryUrl" class="endpoint-url" title="点击一键复制直连地址（已含 Key）">http://127.0.0.1:17880/mcp</div>
-          <div class="endpoint-btns">
-            <button id="copyUrlBtn" class="btn solid sm" title="一键复制带密码 Key 的直连地址">复制</button>
-          </div>
-        </div>
-
-        <div class="divider"></div>
-
+      <section class="surface hero-card" aria-label="设备信息">
         <div class="cred-grid">
-          <div class="cred-cell">
+          <button id="editProfile" class="cred-cell" title="编辑名称、描述和提示词" type="button">
             <span class="cell-label">名称</span>
-            <input id="instanceName" class="bare-input" type="text" maxlength="64" placeholder="电脑名称">
-          </div>
+            <span id="profileName" class="truncate">—</span>
+            <svg aria-hidden="true" width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="m3 17 4-1L17 6l-3-3L4 13Zm9-12 3 3"/></svg>
+          </button>
           <div class="v-divider"></div>
           <div class="cred-cell cred-key">
             <span class="cell-label">密码</span>
-            <input id="accessKey" class="bare-input mono" type="text" maxlength="128" spellcheck="false">
+            <input id="accessKey" class="bare-input mono" type="password" autocomplete="off" aria-label="连接密码" maxlength="128" spellcheck="false">
+            <button id="showKeyBtn" class="mini-icon" title="显示密码" aria-label="显示密码" aria-pressed="false">
+              <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+                <path d="M1.5 10Q10 -2 18.5 10Q10 22 1.5 10Z"></path>
+                <circle cx="10" cy="10" r="2.5"></circle>
+                <path class="eye-slash" d="M3 3l14 14"></path>
+              </svg>
+            </button>
             <button id="randomKeyBtn" class="mini-icon" title="随机刷新">
               <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M13.2 8a5.2 5.2 0 1 1-1.3-3.5M13.4 2.4v2.5h-2.5"></path>
@@ -79,116 +77,144 @@
         </div>
       </section>
 
-      <!-- Tunnel Card -->
-      <section class="surface">
+      <div id="serviceNotice" class="notice" role="status" hidden></div>
+      <div class="channel-tabs" role="tablist" aria-label="访问方式">
+        <button id="lanTab" data-channel="lan" role="tab" aria-controls="lanPanel" aria-selected="true">局域网<span id="lanTabState">已关闭</span></button>
+        <button id="publicTab" data-channel="public" role="tab" aria-controls="publicPanel" aria-selected="false" tabindex="-1">公网<span id="publicTabState">已关闭</span></button>
+      </div>
+      <section id="lanPanel" class="surface network-card" role="tabpanel" aria-labelledby="lanTab">
+        <div class="sec-head">
+          <span class="sec-title">局域网直连</span>
+          <div class="row-gap">
+            <span id="lanStatus" class="sec-meta" aria-live="polite">未开启</span>
+            <label class="switch"><input id="lanToggle" type="checkbox" role="switch" aria-label="局域网直连" disabled><span class="slider"></span></label>
+          </div>
+        </div>
+        <div class="network-field">
+          <span class="cell-label">网卡</span>
+          <span id="lanSingle" class="flex-1 truncate">正在检测…</span>
+          <select id="lanInterface" class="flex-1" aria-label="局域网网卡和 IPv4 地址" hidden></select>
+          <button id="lanShowAll" class="text-btn" hidden>全部网卡</button>
+        </div>
+        <div id="lanDenial" class="err-line" role="status" hidden></div>
+        <div id="lanError" class="err-line" role="alert" hidden></div>
+        <div id="lanAddress" class="address-slot"></div>
+        <div class="muted" id="lanHint">私网跨网段可凭 Key 直连 · HTTP 明文传输，仅限可信网络。</div>
+      </section>
+
+      <section id="publicPanel" class="surface network-card" role="tabpanel" aria-labelledby="publicTab" hidden>
         <div class="sec-head">
           <div class="title-with-help">
             <span class="sec-title">公网穿透</span>
             <button id="guideBtn" type="button" class="help-pill" title="查看免费穿透与永久地址说明">说明</button>
           </div>
-          <span id="tunnelStateText" class="sec-meta">未开启</span>
-        </div>
-
-        <div class="seg" role="tablist">
-          <button type="button" class="seg-btn" data-tab="quick">临时</button>
-          <button type="button" class="seg-btn" data-tab="named">Cloudflare</button>
-          <button type="button" class="seg-btn" data-tab="ngrok">ngrok</button>
-          <button type="button" class="seg-btn" data-tab="tailscale">Tailscale</button>
-          <button type="button" class="seg-btn" data-tab="none">关闭</button>
-        </div>
-
-        <!-- Tab: Quick -->
-        <div id="tab-quick" class="tab-pane" hidden>
-          <div class="pane-row">
-            <span id="quickStateHint" class="muted">免配置随机域名</span>
-            <div class="row-gap">
-              <button id="quickInstallBtn" class="btn ghost sm" hidden>安装组件</button>
-              <button id="activateQuickBtn" class="btn solid sm">开启</button>
-            </div>
+          <div class="row-gap">
+            <span id="tunnelStateText" class="sec-meta" aria-live="polite">已关闭</span>
+            <label class="switch"><input id="publicToggle" type="checkbox" role="switch" aria-label="公网穿透" disabled><span class="slider"></span></label>
           </div>
         </div>
-
-        <!-- Tab: Cloudflare Named -->
-        <div id="tab-named" class="tab-pane pane-col" hidden>
-          <div id="cfSetupBar" class="pane-row" hidden>
-            <span id="cfSetupHint" class="muted">需完成前置授权</span>
-            <div class="row-gap">
-              <button id="installCfBtn" class="btn ghost sm" hidden>安装组件</button>
-              <button id="openCfLoginUrlBtn" class="btn ghost sm" hidden>打开授权页 ↗</button>
-              <button id="loginCfBtn" class="btn solid sm" hidden>登录授权</button>
-            </div>
-          </div>
-
-          <div id="cfOneClickBox" class="pane-col">
-            <div class="input-action">
-              <input id="oneClickHostname" type="text" placeholder="子域名，如 pc.example.com">
-              <button id="oneClickNamedBtn" class="btn solid sm">一键绑定</button>
-              <button id="toggleManualNamedBtn" class="btn ghost sm" title="使用已有 Tunnel ID 或 Token">手动</button>
-            </div>
-            <div id="cfAuthedBar" class="pane-row" hidden>
-              <span class="muted">已授权 Cloudflare</span>
-              <button id="reloginCfBtn" type="button" class="text-btn">切换账号/域名</button>
-            </div>
-          </div>
-
-          <div id="cfManualBox" class="pane-col" hidden>
-            <div class="row-gap">
-              <input id="publicUrl" class="flex-1" type="text" placeholder="https://pc.example.com">
-              <input id="tunnelName" class="w-110" type="text" placeholder="Tunnel ID / Token">
-            </div>
+        <div class="network-field">
+          <label for="publicMode" class="cell-label">穿透方式</label>
+          <select id="publicMode" class="flex-1">
+            <option value="quick">自动临时穿透</option>
+            <option value="named">Cloudflare 固定域名</option>
+            <option value="ngrok">ngrok</option>
+            <option value="tailscale">Tailscale Funnel</option>
+            <option value="custom">自定义反向代理</option>
+          </select>
+          <button id="reconnectBtn" class="btn ghost sm" hidden>重连</button>
+        </div>
+        <fieldset id="publicSetup" class="pane-col">
+          <!-- Tab: Quick -->
+          <div id="tab-quick" class="tab-pane" hidden>
             <div class="pane-row">
-              <button id="backOneClickBtn" class="text-btn">返回一键绑定</button>
-              <button id="applyManualNamedBtn" class="btn solid sm">启用</button>
+              <span id="quickStateHint" class="muted">免配置随机域名</span>
+              <div class="row-gap">
+                <button id="quickInstallBtn" class="btn ghost sm" hidden>安装组件</button>
+              </div>
             </div>
           </div>
-        </div>
 
-        <!-- Tab: ngrok -->
-        <div id="tab-ngrok" class="tab-pane" hidden>
-          <div class="pane-col">
+          <!-- Tab: Cloudflare Named -->
+          <div id="tab-named" class="tab-pane pane-col" hidden>
+            <div id="cfSetupBar" class="pane-row" hidden>
+              <span id="cfSetupHint" class="muted">需完成前置授权</span>
+              <div class="row-gap">
+                <button id="installCfBtn" class="btn ghost sm" hidden>安装组件</button>
+                <button id="openCfLoginUrlBtn" class="btn ghost sm" hidden>打开授权页 ↗</button>
+                <button id="loginCfBtn" class="btn solid sm" hidden>登录授权</button>
+              </div>
+            </div>
+
+            <div id="cfOneClickBox" class="pane-col">
+              <div class="input-action">
+                <input id="oneClickHostname" type="text" placeholder="子域名，如 pc.example.com">
+                <button id="oneClickNamedBtn" class="btn solid sm">一键绑定</button>
+                <button id="toggleManualNamedBtn" class="btn ghost sm" title="使用已有 Tunnel ID 或 Token">手动</button>
+              </div>
+              <div id="cfAuthedBar" class="pane-row" hidden>
+                <span class="muted">已授权 Cloudflare</span>
+                <button id="reloginCfBtn" type="button" class="text-btn">切换账号/域名</button>
+              </div>
+            </div>
+
+            <div id="cfManualBox" class="pane-col" hidden>
+              <div class="row-gap">
+                <input id="publicUrl" class="flex-1" type="text" placeholder="https://pc.example.com">
+                <input id="tunnelName" class="w-110" type="text" placeholder="Tunnel ID / Token">
+              </div>
+              <div class="pane-row">
+                <button id="backOneClickBtn" class="text-btn">返回一键绑定</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Tab: ngrok -->
+          <div id="tab-ngrok" class="tab-pane" hidden>
+            <div class="pane-col">
+              <div class="row-gap">
+                <input id="ngrokAuthToken" class="flex-1" type="password" placeholder="Authtoken">
+                <button id="installNgrokBtn" class="btn ghost sm" hidden>安装</button>
+                <button id="openNgrokDashBtn" class="btn ghost sm" title="获取免费静态域名与 Token">获取 ↗</button>
+              </div>
+              <div class="input-action">
+                <input id="ngrokDomain" type="text" placeholder="静态域名 xxx.ngrok-free.app (选填)">
+              </div>
+            </div>
+          </div>
+
+          <!-- Tab: Tailscale -->
+          <div id="tab-tailscale" class="tab-pane" hidden>
+            <div class="pane-row">
+              <span id="tsStatusText" class="mono muted truncate">检测中…</span>
+              <div class="row-gap">
+                <button id="openTsDownloadBtn" class="btn ghost sm" hidden>下载 ↗</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="tab-custom" class="tab-pane pane-col" hidden>
             <div class="row-gap">
-              <input id="ngrokAuthToken" class="flex-1" type="password" placeholder="Authtoken">
-              <button id="installNgrokBtn" class="btn ghost sm" hidden>安装</button>
-              <button id="openNgrokDashBtn" class="btn ghost sm" title="获取免费静态域名与 Token">获取 ↗</button>
-            </div>
-            <div class="input-action">
-              <input id="ngrokDomain" type="text" placeholder="静态域名 xxx.ngrok-free.app (选填)">
-              <button id="activateNgrokBtn" class="btn solid sm">启用</button>
+              <input id="customPublicUrl" class="flex-1" aria-label="公网基础地址" type="text" placeholder="https://pc.example.com">
+              <div class="w-96"><input id="proxyPort" type="number" min="1024" max="65535" aria-label="反代专用端口" placeholder="17881"></div>
             </div>
           </div>
-        </div>
-
-        <!-- Tab: Tailscale -->
-        <div id="tab-tailscale" class="tab-pane" hidden>
-          <div class="pane-row">
-            <span id="tsStatusText" class="mono muted truncate">检测中…</span>
-            <div class="row-gap">
-              <button id="openTsDownloadBtn" class="btn ghost sm" hidden>下载 ↗</button>
-              <button id="activateTsBtn" class="btn solid sm">启用</button>
-            </div>
-          </div>
-        </div>
-
-        <!-- Tab: None -->
-        <div id="tab-none" class="tab-pane" hidden>
-          <div class="input-action">
-            <input id="customPublicUrl" type="text" placeholder="外部反代 https://... (留空仅本机)">
-            <button id="activateNoneBtn" class="btn ghost sm">应用</button>
-          </div>
-        </div>
-
-        <div id="tunnelError" class="err-line" hidden></div>
-      </section>
-
-      <!-- Local Clients Chips -->
-      <section class="surface">
-        <div class="sec-head">
-          <span class="sec-title">本机接入</span>
-          <button id="copyJsonBtn" class="text-btn">复制 JSON</button>
-        </div>
-        <div id="clientList" class="chip-grid"></div>
+        </fieldset>
+        <div id="proxyHint" class="muted" hidden></div>
+        <div id="tunnelError" class="err-line" role="alert" hidden></div>
+        <div id="publicAddress" class="address-slot"></div>
+        <div id="publicHint" class="muted"></div>
       </section>
     </main>
+
+    <div id="endpointBox" class="endpoint-box" hidden>
+      <button id="primaryUrl" class="endpoint-url" disabled>正在获取地址…</button>
+      <div class="endpoint-btns">
+        <button id="copyUrlBtn" class="btn solid sm" title="复制完整 URL，包含连接密码" disabled>复制直连地址</button>
+        <button id="copyPlainBtn" class="btn ghost sm" title="不含密码，需另外配置认证" disabled>复制纯地址</button>
+        <button id="copyHttpJsonBtn" class="btn ghost sm" title="复制 HTTP 配置，含 Bearer 密码" disabled>复制 JSON</button>
+      </div>
+    </div>
 
     <!-- SETTINGS VIEW -->
     <main id="viewSettings" class="view settings-view" hidden>
@@ -196,6 +222,36 @@
         <button id="backMainBtn" class="text-btn">← 返回</button>
         <span class="sec-title">设置与调用记录</span>
       </div>
+
+      <section class="surface pane-row">
+        <span class="sec-title">MCP 信息</span>
+        <button id="editProfileSettings" class="text-btn" type="button">编辑名称、描述和提示词 →</button>
+      </section>
+
+      <section class="surface" aria-label="软件更新">
+        <div class="pane-row">
+          <span class="sec-title">PC-MCP <span id="appVersion" class="sec-meta"></span></span>
+          <div class="row-gap">
+            <button id="releasePageBtn" class="text-btn">发布页 ↗</button>
+            <button id="checkUpdateBtn" class="btn ghost sm">检查更新</button>
+          </div>
+        </div>
+        <div id="updateRow" class="pane-row" hidden>
+          <span id="updateMessage" class="muted flex-1" role="status"></span>
+          <button id="downloadUpdateBtn" class="btn solid sm" hidden>下载新版 ↗</button>
+        </div>
+      </section>
+
+      <section class="surface">
+        <div class="sec-head">
+          <span class="sec-title">本机 MCP 配置</span>
+          <div class="row-gap">
+            <select id="localFormat" aria-label="本机 MCP 配置类型"><option value="http">HTTP</option><option value="stdio">stdio</option></select>
+            <button id="copyJsonBtn" class="btn ghost sm">复制配置</button>
+          </div>
+        </div>
+        <div id="localHint" class="muted">复制本机 HTTP 配置，包含连接密码。</div>
+      </section>
 
       <section class="surface form-stack">
         <div id="autoStartRow" class="pane-row">
@@ -218,11 +274,6 @@
         </div>
 
         <div class="field">
-          <label for="customInstructions">附加 AI 提示（选填）</label>
-          <input id="customInstructions" type="text" placeholder="例如：工作目录在 D:\Projects">
-        </div>
-
-        <div class="field">
           <label for="externalMcpsInput">聚合外部 MCP（名称 = 命令）</label>
           <textarea id="externalMcpsInput" rows="2" placeholder="playwright = npx @playwright/mcp@latest"></textarea>
         </div>
@@ -230,7 +281,7 @@
         <div id="settingsError" class="err-line" hidden></div>
 
         <div class="pane-row">
-          <span id="tokenCountText" class="muted">已授权设备：0</span>
+          <span id="tokenCountText" class="muted">OAuth 授权：0</span>
           <div class="row-gap">
             <button id="revokeAllBtn" class="btn ghost sm">清空授权</button>
             <button id="saveAdvBtn" class="btn solid sm">保存</button>
@@ -260,7 +311,7 @@
             <span class="guide-name">临时</span>
             <span class="guide-tag">零门槛 · 重启换地址</span>
           </div>
-          <p class="guide-desc">免账号、免域名，点「开启」自动下载组件并分配公网 HTTPS 地址。适合临时使用；软件或电脑重启后地址会重新随机分配。</p>
+          <p class="guide-desc">打开公网开关后优先使用 Cloudflare，失败时尝试 Pinggy。重连后地址可能改变。关闭开关即停止隧道，无需再点应用。</p>
         </div>
 
         <div class="divider"></div>
@@ -270,7 +321,7 @@
             <span class="guide-name">ngrok</span>
             <span class="guide-tag free">免买域名 · 免费永久地址</span>
           </div>
-          <p class="guide-desc">每个免费账号赠送 <strong>1 个永久固定子域名</strong>（<code>*.ngrok-free.app</code>）。复制 Token 与免费域名填入，点「启用」，重启永不换地址（免费版含 1GB/月流量额度，首次网页授权需点一次 Visit Site）。</p>
+          <p class="guide-desc">填入 Authtoken 和账号中的静态域名，再打开公网开关。固定域名可避免重新连接后地址变化。</p>
           <button type="button" class="text-btn accent" data-ext="https://dashboard.ngrok.com/domains">前往领取免费域名与 Token ↗</button>
         </div>
 
@@ -281,7 +332,7 @@
             <span class="guide-name">Tailscale</span>
             <span class="guide-tag free">免买域名 · 永久不限流</span>
           </div>
-          <p class="guide-desc">安装并登录 Tailscale 后，官方免费分配永久 HTTPS 域名（<code>机器名.tailnet.ts.net</code>）。在 Tailscale 后台启用 Funnel 后，回到本面板点「启用」即可直连，无流量上限、无确认拦截页。</p>
+          <p class="guide-desc">安装并登录 Tailscale，在后台允许 Funnel 后，回到本面板打开公网开关。</p>
           <button type="button" class="text-btn accent" data-ext="https://tailscale.com/download">下载 Tailscale 客户端 ↗</button>
         </div>
 
@@ -292,7 +343,12 @@
             <span class="guide-name">Cloudflare</span>
             <span class="guide-tag">自有域名 · 一键固定</span>
           </div>
-          <p class="guide-desc">适合自己已有托管在 Cloudflare 的域名。浏览器授权一次后，填入想用的子域名（如 <code>pc.example.com</code>）点「一键绑定」，软件自动创建隧道并写入 DNS，永久固定。</p>
+          <p class="guide-desc">已有 Cloudflare 托管域名时，授权后填入子域名并点「一键绑定」配置 DNS，再打开公网开关。</p>
+        </div>
+        <div class="divider"></div>
+        <div class="guide-item">
+          <span class="guide-name">自定义反向代理</span>
+          <p class="guide-desc">反代请指向页面给出的专用回环端口。关闭开关会停止此端口，不能停止你在其他程序里配置的代理。请勿把代理直接指向本机主服务。</p>
         </div>
       </section>
 
@@ -301,7 +357,7 @@
           <div class="guide-head">
             <span class="guide-name">客户端怎么填？</span>
           </div>
-          <p class="guide-desc"><strong>一键直连（全部客户端通用）</strong>：点顶部「复制」会自动复制<strong>已带密码 Key 的完整 URL</strong>（<code>?key=...</code>），粘贴到 Gemini / Claude / ChatGPT / Claude Code / Cursor / DSH 即可一步直连，无需二次复制密码。</p>
+          <p class="guide-desc">切换局域网、公网页签不影响运行状态。「复制直连地址」含密码；「复制纯地址」不含密码；「复制 JSON」使用 Bearer 请求头。本机配置在设置中。</p>
           <p class="guide-desc">若个别客户端强制走 OAuth 网页弹窗，在授权页输入面板里的<strong>密码</strong>即可。</p>
         </div>
       </section>
@@ -309,11 +365,37 @@
 
     <!-- Bottom Bar -->
     <footer class="footbar">
-      <span id="footStatus" class="foot-meta mono">127.0.0.1:17880/mcp</span>
+      <span id="footStatus" class="foot-meta"></span>
       <button id="quitBtn" class="text-btn danger">退出</button>
     </footer>
   </div>
 
+  <dialog id="profileDialog" aria-labelledby="profileTitle">
+    <form id="profileForm">
+      <header>
+        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M12 17v3m-4 0h8"/></svg>
+        <div><h2 id="profileTitle">编辑 MCP 信息</h2><span>客户端重新连接后生效</span></div>
+        <button type="button" id="closeProfile" aria-label="关闭">×</button>
+      </header>
+      <div class="field">
+        <label for="instanceName">名称<span id="instanceNameCount"></span></label>
+        <input id="instanceName" type="text" required placeholder="例如：公司打包机">
+      </div>
+      <div class="field">
+        <label for="description">描述<small>选填</small><span id="descriptionCount"></span></label>
+        <textarea id="description" rows="2" placeholder="这台电脑主要用来做什么？"></textarea>
+      </div>
+      <div class="field">
+        <label for="customInstructions">提示词<small>选填</small><span id="customInstructionsCount"></span></label>
+        <textarea id="customInstructions" rows="5" placeholder="希望 AI 操作这台电脑时注意什么？"></textarea>
+      </div>
+      <footer>
+        <span id="profileHint" role="status">请勿填写密码或密钥</span>
+        <button type="button" id="cancelProfile">取消</button>
+        <button id="saveProfile" type="submit">保存</button>
+      </footer>
+    </form>
+  </dialog>
   <script src="./renderer.js"></script>
 </body>
 </html>

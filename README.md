@@ -1,72 +1,106 @@
-# PC-MCP
+# PC-MCP 0.2.0 原生版
 
-无沙盒限制、零门槛配置的通用个人电脑控制 MCP 软件（Windows 右下角系统托盘小窗口应用）。
+PC-MCP 使用 Rust 提供 MCP、Web 管理和后台作业，Windows 托盘由 Win32 + Direct2D / DirectWrite 绘制。Windows x64 分发一个 EXE，Linux x86_64 分发一个 ELF。普通运行无需安装 Electron、Node.js、WebView2、.NET、VC++ 运行库或浏览器引擎。只有打开高级 Web 控制台时才使用用户已有的浏览器。
 
-连接即解锁全盘文件读写编辑、自动防超时后台终端、实时屏幕截图、窗口控制、Windows UIAutomation 控件树与键鼠操作、系统剪贴板以及外部 `stdio` MCP 聚合挂载。同时兼容 **Gemini Web**、**Claude Web / App**、**ChatGPT Web**、**Cursor**、**Claude Desktop**、**Windsurf**、**Claude Code**、**Codex** 等所有主流客户端。
+> **权限边界**：连接密码和 OAuth 授权代表程序所用账户的机器操作权限，包括文件、命令和桌面。请用普通账户运行，仅授权可信客户端。默认只绑定本机回环地址，局域网与公网为独立开关。局域网 HTTP 是明文；建议优先复制带 Bearer 请求头的 JSON，避免把含密码的直连网址放入日志、截图或聊天。
 
-## 一键打包与发布
+## 下载 v0.2.0
+
+[Windows x64 托盘版](https://github.com/MrCKR/pc-mcp/releases/download/v0.2.0/PC-MCP-0.2.0-x64.exe) · [Linux x86_64 无界面版](https://github.com/MrCKR/pc-mcp/releases/download/v0.2.0/pc-mcp-0.2.0-linux-x86_64) · [SHA-256 校验清单](https://github.com/MrCKR/pc-mcp/releases/download/v0.2.0/SHA256SUMS.txt) · [发布说明](https://github.com/MrCKR/pc-mcp/releases/tag/v0.2.0)
+
+从 0.1.x 升级前，请备份配置并退出旧程序。0.2.0 不再使用 Electron、Node.js 启动器或旧版 Linux 安装脚本；使用 stdio 或系统服务时，请把命令改为新程序的实际路径，并刷新 MCP 工具列表。
+
+## 使用与迁移
+
+- Windows：退出旧程序后双击 `PC-MCP-0.2.0-x64.exe`。点击托盘图标打开面板，主开关控制所有入口，两个标签分别管理局域网和公网。点击齿轮可复制本机配置、检查更新、查看显示设备状态、切换登录启动；「高级设置与调用记录」在默认浏览器打开本机管理页。窗口关闭按钮只收起面板，选「退出」停止服务。
+- Linux：执行 `chmod +x pc-mcp-0.2.0-linux-x86_64` 后运行 `./pc-mcp-0.2.0-linux-x86_64 --serve`。需要常驻时可由现有进程管理器启动；程序不自动安装系统服务。另开一个终端执行 `--status` 查看本机连接密码（勿在录屏或公开日志中执行）。服务器管理页仅在本机开放；远程维护使用受信任的 SSH 端口转发到回环地址。
+- 点击托盘面板或 Web 主页的「名称」，可一起编辑**名称、描述、提示词**。名称必填；描述和提示词可留空或清除。保存后客户端重新连接即可收到新内容，不需要重启服务。旧配置保留原名称和提示词。描述和提示词会发送给已连接的客户端，请勿填写密钥。提示词不是权限控制。
+- 默认管理页 `http://127.0.0.1:17880/__admin/`，默认 MCP 端点 `http://127.0.0.1:17880/mcp`。暂停后仍允许登录本机管理页恢复。新用户首次启动使用随机密码。双击已有原生实例时复用当前托盘；`--hidden` 隐藏启动，`--stdio` 直接使用标准输入输出，`--help` 查看命令。
+- 配置位置沿用 Windows `%APPDATA%\pc-mcp` 或 Linux `~/.pc-mcp`，可用 `PC_MCP_DATA_DIR` 隔离测试。保留 `settings.json` 和 `oauth.json`，首次试用前建议备份。旧版已开启的局域网、公网或外部服务配置可能在启动后恢复。不要让两个版本同时使用一个目录。旧版 stdio 桥接、登录启动和系统服务不会自动替换为新程序，切换后应重新复制配置、重新设定启动项。回退时退出新版，用原版程序及原配置备份恢复。
+- 独立程序会创建配置文件、文件锁和按需缓存。**单文件分发不意味着零写盘**。打包不包含用户数据、第三方穿透客户端、开发工具或语言运行环境。
+
+## 功能范围
+
+- MCP Streamable HTTP、旧式 HTTP+SSE 和 stdio。协议版本 `2025-06-18`、`2025-03-26`、`2024-11-05`。支持固定密钥、可选查询参数、OAuth 动态注册及 S256 PKCE 授权。未登记的 OAuth 回调会被拒绝，刷新令牌一次性轮换。CLI stdio 和 HTTP 的作业表彼此独立；每个 stdio 请求（包括同一批次中的下一项）都会重新读取暂停状态。
+- Linux 10 个工具：`pc_info`、`fs_read`、`fs_write`、`fs_edit`、`fs_list`、`fs_ops`、`fs_search`、`fs_download`、`shell_exec`、`job_manage`。Windows 加入 `screen_capture`、`window_app`、`gui_action`、`clipboard`，共 14 个。工具定义见 `rust/tools.json`。可在高级设置中聚合用户已安装的外部 stdio MCP 服务。文件冲突保护使用 `expected_sha256`（不存在时为 `missing`），作业支持 `offset` / `stderr_offset` 分开重读。锁限同一服务进程，不阻止其他程序写盘。
+- Windows：RC.17 开始，截图、会话预检、窗口和控件操作、剪贴板按需复用同一 EXE 的桌面工作进程，空闲约 30 秒自动退出。应用启动、显卡驱动管理和真屏自检仍使用独立助手。截图支持区域、显示器、指定窗口；DXGI / WGC / GDI 按目标回退，窗口只用 PrintWindow / WGC。锁屏、非活动会话或窗口最小化不强制恢复。`shell_exec` 仍使用用户指定的系统命令解释器。详见[桌面引擎与调用示例](docs/desktop-engine.md)。
+- 局域网：仅允许独立私网 IPv4 网卡，接受来自其他 RFC 1918 网段的私网设备，需同一 Key，不开放管理台或 OAuth。网卡、IP 或掩码变化后不会自动切换到其他地址。公网：Cloudflare Quick/Named、ngrok、Tailscale Funnel、自定义反代。Cloudflare 和 ngrok 按需从官方来源获取并校验，可能需联网；备用 Pinggy 依赖 OpenSSH，Tailscale 需要已安装并登录。自定义反向代理只转发到专用回环入口（默认 17881），不要指向管理端口。
+- **虚拟显示器（可选，Windows 10 2004 / Build 19041 以上的 x64 系统）**：设置 → 安装虚拟显示器，阅读提示并完成 Windows 授权。使用 Amyuni Technologies 的 USBMMIDD v2，默认 1920 × 1080。**免费版许可说明可能弹出不受厂商控制的广告页面**。不会安装 RustDesk、添加远控服务、修改登录方式或打开防火墙端口。正常运行 PC-MCP 不会自动安装驱动。
+- 安装助手复用匹配的签名包或先暂存内置包，绑定本程序的固定设备，按需请求添加一台监视器，等待其稳定。退出程序不主动移除设备。若托盘和服务开关开启，普通权限托盘在本地解锁且多次确认无屏时，可为已安装的本程序设备尝试恢复监视器，不重复安装、不循环请求。没有常驻系统服务，不保证未登录时自动建屏。卸载只移除已核实归属的设备，保留驱动包。
+- **只读状态**：`pc_info` 使用 `{"action":"display_status"}` 只读查看。`staged` 只表示驱动包；`deviceOwned`、`driverBound`、`driverStarted`、`monitorPresent` 分别表示专属设备、已绑定、已启动、子监视器在场。`independentOutput` 与 `verified` 分别表示独立本地显示路径和本次路径的两帧验证。设备不是登录桌面，安装设备不会自动登录或解锁 Windows。详见[虚拟显示器使用说明](docs/virtual-display.md)。
+- **真屏自检**：系统提供本程序唯一的本地虚拟输出且桌面已解锁、空闲时，普通权限托盘助手自动用 DXGI 或 WGC 检查 96×24 区域的两组随机色块与私有控件响应。不保存画面，不发送全局键鼠。不在 RDP 或未登录时假报验证成功。
+- **虚拟屏优先于 RDP**：当同一活动远程会话能枚举到独立虚拟显示器，默认截取该虚拟屏；若有多块，优先主屏，其次按设备名稳定选择。指定窗口、显示器编号、区域始终优先。本地非 RDP 多屏默认仍截整个桌面。可用 `--display-helper --status` 只读查看 `rdpDemand`：`rdp-only` 为仅 RDP，`existing` 为现有虚拟屏，`shared-or-unknown`、`other-output`、`physical-or-unknown` 表示无法排除其他用户或显示设备。
+- `remote_session: true` 和 `route: "virtual"` 可同时出现。默认虚拟屏截图返回 `virtual_preferred: true`，窗口列表把该屏窗口排在前面。带 `frame_id` 的鼠标请求直接使用返回图片中的整数坐标，不要再次换算；不带时沿用桌面物理坐标：`x = origin_x + 图中横坐标 / scale_x`，`y = origin_y + 图中纵坐标 / scale_y`。若坐标越界、键盘焦点不在所观察的虚拟屏或布局已变化，先重新观察，不把输入重发到 RDP。剪贴板仍属于当前会话。
+- **每次截图自动选路**：无需增加调用参数。先判断当前会话，再检查请求实际覆盖的显示目标。`route` 为 `desktop`（优先 DXGI）、`rdp`（WGC → GDI → DXGI → 窗口重绘）、`virtual` / `mixed`（WGC → DXGI → GDI）、`unknown`（仅尝试已枚举的显示器）或 `window`（只取指定窗口）。`backend` 为最终执行的接口，`session_id` 和 `waited_for_output` 标明会话和是否等待过输出。窗口截图无需先找到显示器；指定区域、窗口或显示器绝不自动改成整屏。显示设备变化时应重新发起请求。
+- **等待与失败**：截图只观察显示状态，不安装或重建设备。远程会话临时断开时短暂复查，仅在同一会话恢复后继续。`SESSION_DISCONNECTED` 表示当前会话仍不可用。其他会话的屏幕不会被当成原会话返回。
+- **PC Use**：窗口列表、控件树和截图共享会话与显示状态检查；剪贴板只依赖已解锁的活动会话。普通输入在排队前确定目标，执行前重新核对；绑定截图的动作在桌面忙时直接拒绝，不排队等待过期。等待显示恢复期间不重放旧输入。若返回 `DESKTOP_CHANGED`、`FRAME_STALE` 或 `WINDOW_OBSCURED`，应重新观察并决定是否继续，不能自动重复点击。
+- **图像格式**：`screen_capture` 默认 PNG；可指定 `{"format":"jpeg","quality":85}`，质量 1–100，仅限 JPEG。保存到磁盘的图片与返回图片格式一致。使用 `frame_id` 或 `element_id` 均需同一 MCP 会话，HTTP 客户端应保留 `Mcp-Session-Id`。
+- **双屏及多屏**：RC.18 起，非窗口截图元数据 `displays` 列出本次枚举的 `index`、`primary`、物理原点 `x/y` 及尺寸 `width/height`。`display_index` 从 0 开始，不保证 0 是主屏。按编号截屏时另返回本次 `display_index`。布局变动后重新获取编号。默认宽度上限作用于整张拼接图；需要原图请传 `max_width: 0`。
+
+### 画面暂停时操作窗口控件
+
+如果活动 RDP 会话取不到正常帧，`screen_capture` 可以请求可见应用重绘。此时 `backend` 为 `repaint`，`live_monitor_frame` 为 `false`。这不是显示驱动，也不是来自另一会话的屏幕。仅输出请求范围；按窗口前后顺序合成，保护状态不明、窗口遮挡发生变化、空白或无法覆盖完整区域时拒绝该结果。自绘界面、GPU 内容、透明效果不一定能还原。收到重绘图或 RDP 纯色图后，同一 MCP 会话的模拟鼠标键盘输入会被阻止，直到获得正常截图；可继续使用控件操作。
+
+使用 `window_app` 的 `list` 找到目标窗口，再用 `gui_action` 的 `ui_tree` 读取控件。只对 `actions` 中声明支持的操作使用 `element_id`。下面是同一个 MCP 会话中的参数示意，每次执行后重新读树，不能复用上一次的 ID：
+
+```json
+{"action":"ui_tree","hwnd":12345}
+{"action":"set_value","hwnd":12345,"element_id":"本次树中普通编辑框的引用","text":"整个替换文本"}
+{"action":"ui_tree","hwnd":12345}
+{"action":"invoke","hwnd":12345,"element_id":"新树中按钮的引用"}
+```
+
+这种方式调用 Windows UI Automation，不发送全局按键或鼠标，不访问剪贴板，不模拟桌面像素。密码框不可用。`dispatched` 只表示控件调用已发出；请重读状态验证，超时也不要自动重放。引用最长 30 秒、一次使用，绑定 MCP 会话、原窗口、进程、显示布局与控件身份。HTTP 客户端必须保留初始化时的 `Mcp-Session-Id`。自绘界面可能没有可操作控件。用户最小化的是 RDP 客户端，而不是目标应用窗口；锁屏、断开或安全桌面下仍拒绝操作。不会把控制台里的另一份程序当作原目标。
+
+### 区分设备启动失败与 RDP 暂停渲染
+
+设备能匹配到驱动不等于驱动已正常启动。托盘会显示设备管理器问题码和可用的 NTSTATUS，例如 `Code 31 · 0xC0000001`。用 `pc_info` 的 `display_status` 读取 `driver_error`；不能据此认定某个 Windows 版本不兼容。
+
+RC.16 不再内置 MttVDD 或自动换绑。`driverProvider=amyuni` 表示当前方案，是否已安装看 `devicePresent`/`driverBound`；`legacyDevice=true` 为旧版设备，只能查看和明确卸载，不自动迁移。`displaySupported=false` 时禁止新安装和自动恢复。`restartRequired=true` 时不继续建屏，不自动重启或禁用适配器。若检测到其他程序已使用相同驱动，不接管该设备。
+
+`deviceReady` 要求设备匹配、驱动启动、子监视器存在且 `monitorHealthy=true`。`desktopState` 单独标明当前会话 `local` / `remote` / `locked` / `inactive` / `unknown`。独立运行验收要求本地控制台与运行会话相同，`remote=false`、`independentOutput=true`、`verified=true`；不能将驱动库已安装、重绘图或控件树返回成功当作验收通过。
+
+RDP 的显示配置由远程桌面栈控制，普通控制台虚拟屏不能替代它。客户端最小化时，Windows 可能暂停画面更新。此时不要盲点，优先用窗口列表、指定窗口的控件树或窗口截图。若还原后画面恢复，参阅 [微软的 RDP 最小化排障说明](https://learn.microsoft.com/en-us/troubleshoot/power-platform/power-automate/desktop-flows/ui-automation/uipi-issues#the-rdp-window-is-minimized-during-execution)。这是发起连接一端的设置，程序不会代改。关闭连接或锁定会话与最小化不同。
+
+## 检查更新与下载
+
+Windows 托盘「设置 → 检查更新」只检查 [GitHub 最新正式版](https://github.com/MrCKR/pc-mcp/releases/latest)。本地 RC 包不会被当作线上更新，也不会自动降级。发现更高版本且有可验证的 x64 包时，点击「下载新版」查看进度。校验大小、SHA-256、产品名和版本后，文件保存到配置目录的 `updates` 子目录；「打开目录」可查看。仅下载不会退出程序，也不会自动开始安装。
+
+点击「安装并重启」并确认后才会再次核对线上版本及本地文件、备份和替换程序。请先完成运行中的任务。失败时尝试回滚，旧版本备份在程序旁。发布摘要不是独立的数字签名；Windows 主程序本身未签名。缺少匹配包或校验信息时只提供发布页。Web 页只能通过浏览器在浏览器所在的设备下载，不代表服务端已下载或校验，不会远程安装。
+
+## 构建与验证
+
+Windows 需要 Rust stable MSVC x64、Visual Studio 2022 Build Tools 的 C++ 工具和 Windows 10/11 SDK（已验证 10.0.26100.0）。在项目根目录运行：
 
 ```powershell
-# 一键运行测试并打包 Windows 单文件版 (PC-MCP-<version>-x64.exe) + Linux 无依赖发行包 (.tar.gz) 到 dist/
-pnpm run build
-
-# 一键打包并自动打 Tag、推送到 GitHub Releases（需已登录 gh CLI）
-pnpm run release
+pwsh -NoProfile -File scripts/build-native.ps1
+python -I -B test/native-smoke.py dist/PC-MCP-0.2.0-x64.exe
 ```
 
-> 配置、授权凭证与本机 `stdio` 运行时自动持久化在 `%APPDATA%\pc-mcp\`（Linux 为 `~/.pc-mcp/`），单文件 `.exe` 随意移动或覆盖升级均不会丢失配置。
+脚本只获取校验固定摘要的构建资源、编译、测试及复制单文件，不装驱动、不删除旧产物、不推送或发布。分开构建时先执行 `scripts/prepare-native.ps1`，再用 `cargo build --locked --release --target x86_64-pc-windows-msvc`。静态 CRT 由 `.cargo/config.toml` 指定。正式发版时同步 `Cargo.toml`、锁文件与 `native/pcmcp.rc` 版本。`test/render-tray.cpp` 使用设定的样例状态在 WIC 内存位图执行真实绘制，不读取用户桌面。
 
-## 快速启动（开发态）
+**设备回退隔离测试**：在 VS x64 开发者命令行中执行以下命令。测试编译生产版的卸载判断，但把枚举、读取标记和卸载操作替换成内存对象。若依赖表出现 SetupAPI、NewDev 或 CfgMgr32，请停止，不要运行。测试不访问真实设备，不是实际卸载验收。
 
-```powershell
-# 启动右下角系统托盘小窗口应用
-pnpm start
-# 或直接双击目录内的 Start-PC-MCP.vbs（无黑框静默驻留托盘）
-
-# 仅命令行后台服务模式
-pnpm run serve
-
-# 本机 stdio MCP 直连模式（供本机客户端直接调用）
-pnpm run stdio
-
-# 运行端到端自动化测试
-pnpm test
+```cmd
+cl /nologo /EHsc /std:c++17 /permissive- /MT /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /Fo:target\pnp-rollback.obj /Fe:target\pnp-rollback.exe test\pnp-rollback.cpp
+dumpbin /dependents target\pnp-rollback.exe
+target\pnp-rollback.exe
 ```
 
-## 无图形 Linux 服务器 / VPS / NAS / WSL 一键部署
+Windows 可选验收：将 `test/capture-fixture.cpp` 编译为独立测试程序（链接 user32、gdi32），用带 Pillow 的 Python 运行 `python test/capture-route.py <PC-MCP路径> <测试程序路径>`。该测试通过 stdio 核对自建离屏窗口的蓝绿像素，并通过 stdio 与本机回环 HTTP 验证填写编辑框、调用按钮、拒绝跨会话调用及重放，不读取其他窗口内容。
 
-核心服务端**零第三方 npm 依赖**（无需在服务器上下载安装 Electron，仅需 Node.js >= 20）：
+Linux 原生构建需要 Rust、C 编译工具、musl 标准库及对应 C 工具链。测试用 Python 3.11+，运行时不需要 Python：
 
-```bash
-# 1. 上传或克隆项目到服务器后，一行脚本自动下载 cloudflared、注册 systemd 开机自启并输出公网地址与连接密码：
-bash install-linux.sh
-
-# 2. 常用终端管理命令：
-pc-mcp status                                                    # 查看当前运行状态、公网 MCP URL 与连接密码
-pc-mcp set --name "香港服务器" --key "MyPassword123"             # 修改机器识别名或连接密码
-pc-mcp tunnel quick                                              # 切换为免域名临时公网隧道
-pc-mcp tunnel named linux.example.com                            # 一键登录并绑定 Cloudflare 固定域名
-pc-mcp tunnel ngrok --token <TOKEN> --domain xxx.ngrok-free.app  # 自动下载 Linux ngrok 并绑定免费永久域名
-pc-mcp tunnel tailscale                                          # 启用 Tailscale Funnel 永久公网域名
-pc-mcp service status                                            # 查看 systemd 守护进程状态（支持 restart / logs / uninstall）
+```sh
+cargo test --locked --target x86_64-unknown-linux-musl
+cargo build --locked --release --target x86_64-unknown-linux-musl
+python3 -I -B test/native-smoke.py target/x86_64-unknown-linux-musl/release/pc-mcp
 ```
 
-- **内置 Web 管理面板**：无图形环境下同样可用浏览器打开 `http://服务器IP:17880/__admin`（或通过已连通的公网域名 `/__admin`），输入连接密码即可使用与 Windows 托盘完全一致的可视化配置界面。
-- **无图形工具集自适应**：在无桌面 Linux 下自动隐藏 4 项 Windows 桌面 GUI 工具，向 AI 暴露 `pc_info`（含 `df` 磁盘挂载容量）、全盘 `fs_*` 读写编辑与 `ripgrep` 搜索、无限制 `bash` 终端与防 60 秒超时后台任务 `job_manage` 及外部 `stdio` MCP 扩展。
+也可从 Windows 使用项目本地 Zig 和匹配的 Rust musl sysroot 交叉构建（`scripts/check-musl.ps1 -Action build -Release`），用 `scripts/smoke-wsl.py` 在指定 WSL 测试环境运行黑盒测试。测试使用临时配置、高位随机端口和回环连接，不进行真实的驱动安装、桌面输入、在线替换或公网隧道创建。
 
-## 核心特性
+## 第三方组件
 
-1. **零限制全机直通（无两阶段激活、无目录白名单、无文件大小上限）**
-   - `pc_info`：电脑配置、磁盘空间、网络 IP、进程列表与查杀
-   - `fs_read` / `fs_write` / `fs_edit` / `fs_list` / `fs_ops` / `fs_search` / `fs_download`：全盘文件读写、图片原生多模态返回、精确文本替换、内置 `ripgrep` 极速搜索、URL 直下落盘
-   - `shell_exec` + `job_manage`：PowerShell / CMD / Bash 无限制执行；超过 `wait_ms`（默认 25 秒）**不强杀进程**，自动无缝转入后台返回 `job_id`，彻底规避网页端 AI 60 秒 HTTP 超时断连
-   - `screen_capture` / `window_app` / `gui_action` / `clipboard`：DPI 感知物理像素全屏/窗口截图、窗口前置/缩放/启动程序、Windows UI Automation 控件树识别、Unicode 中文打字与快捷键、剪贴板图文读写
-2. **极简一页式配置**
-   - **固定连接密码**：OAuth 2.1（PKCE + DCR，供 Gemini / Claude / ChatGPT 网页与手机端授权）与 `Bearer <密码>` / `?key=<密码>` 共用同一个固定连接密码，无需反复生成临时配对码。
-   - **双协议 + Schema 自动清洗**：同一地址同时支持 MCP `Streamable HTTP` 与旧版 `HTTP+SSE`，自动扁平化清洗 JSON Schema。
-   - **四种公网穿透方案（均已隔离全局 `config.yml` 冲突，切换选项卡仅预览不中断当前运行隧道）**：
-     - **临时免配（Cloudflare Quick Tunnel）**：零账号零域名即开即用。
-     - **CF 固定域名（真·一键绑定）**：只需填一个子域名（如 `pc.example.com`）点「一键绑定固定」，自动创建隧道、配置 DNS 并永久生效。
-     - **ngrok 免费静态域名（免买域名白嫖永久地址）**：内置一键下载 `ngrok.exe`，填入免费账号送的 1 个永久静态域名（`*.ngrok-free.app`）重启永不换地址。
-     - **Tailscale Funnel（免买域名永久 `ts.net`）**：一键开启 `https://<机器名>.<tailnet>.ts.net` 永久正规 HTTPS 公网直连，无拦截页、不限流量。
-   - **本机 AI 一键接入**：自动检测 Claude Desktop、Cursor、Windsurf、Claude Code、Codex，一键写入配置。
+- Windows x64 版包含 [Amyuni Technologies Inc.](https://www.amyuni.com/) 的 [USB Mobile Monitor Virtual Display 2.0.0.1](https://www.amyuni.com/downloads/usbmmidd_v2.zip)，Copyright 2014-2021 Amyuni Technologies Inc. 原始 INF、CAT、x64 DLL 及许可文件保持不变，不包含第三方安装器。独立实现控制逻辑，行为参考 [RustDesk 1.5.5](https://github.com/rustdesk/rustdesk/blob/1.5.5/src/virtual_display_manager.rs)，不是 RustDesk 分发版。驱动使用原厂许可而非本项目 MIT 许可，允许通过 `--display-helper --license` 查看随包原文。
+- [nlohmann/json 3.12.0](https://github.com/nlohmann/json/releases/tag/v3.12.0)，[MIT 声明](native/nlohmann-LICENSE.txt)。
+- Windows `--licenses` 可查看这两项许可；Rust 依赖版本见 `Cargo.lock`。

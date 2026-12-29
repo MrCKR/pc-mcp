@@ -1,0 +1,573 @@
+[
+  {
+    "name": "pc_info",
+    "description": "Inspect this PC or manage running processes: hardware/OS summary, logical drives & free space, LAN IPs, running process list, or terminate a process by PID/name.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "summary",
+            "processes",
+            "kill_process"
+          ],
+          "description": "Action to execute (default: summary)."
+        },
+        "filter": {
+          "type": "string",
+          "description": "Optional process name or window title substring filter when action=\"processes\"."
+        },
+        "pid": {
+          "type": "integer",
+          "description": "Target process PID when action=\"kill_process\"."
+        },
+        "process_name": {
+          "type": "string",
+          "description": "Target process executable name (e.g. \"notepad.exe\") when action=\"kill_process\"."
+        }
+      }
+    }
+  },
+  {
+    "name": "fs_read",
+    "description": "Read any file on this PC without path restrictions. Text files return line-numbered UTF-8 text (pass limit=0 to read the entire file). Image files (.png/.jpg/.webp/.gif/.bmp) return native multimodal image blocks.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "file_path": {
+          "type": "string",
+          "description": "Path to the file (supports absolute paths across all drives and ~)."
+        },
+        "offset": {
+          "type": "integer",
+          "description": "1-based start line for text files (default: 1)."
+        },
+        "limit": {
+          "type": "integer",
+          "description": "Max lines to return (default: 2000; pass 0 for unlimited)."
+        },
+        "encoding": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "utf8",
+            "base64"
+          ],
+          "description": "Read mode (default: auto)."
+        }
+      },
+      "required": [
+        "file_path"
+      ]
+    }
+  },
+  {
+    "name": "fs_write",
+    "description": "Create, overwrite, or append to any file on this PC (UTF-8 text or raw binary via base64). Automatically creates parent directories.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "file_path": {
+          "type": "string",
+          "description": "Target file path."
+        },
+        "content": {
+          "type": "string",
+          "description": "Text content (or base64 string when encoding=\"base64\")."
+        },
+        "encoding": {
+          "type": "string",
+          "enum": [
+            "utf8",
+            "base64"
+          ],
+          "description": "Content encoding (default: utf8)."
+        },
+        "append": {
+          "type": "boolean",
+          "description": "Append instead of overwriting (default: false)."
+        },
+        "expected_sha256": {
+          "type": "string",
+          "description": "Optional SHA-256 from fs_ops(stat), or \"missing\" to require a new file. On FILE_CONFLICT re-read the file before retrying."
+        }
+      },
+      "required": [
+        "file_path",
+        "content"
+      ]
+    }
+  },
+  {
+    "name": "fs_edit",
+    "description": "Perform exact string replacement(s) in any text file on this PC while preserving original CRLF/LF line endings and BOM.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "file_path": {
+          "type": "string",
+          "description": "Target file path."
+        },
+        "expected_sha256": {
+          "type": "string",
+          "description": "Optional SHA-256 from fs_ops(stat); refuses edits based on a stale file version."
+        },
+        "old_string": {
+          "type": "string",
+          "description": "Exact text to find (for single replacement)."
+        },
+        "new_string": {
+          "type": "string",
+          "description": "Replacement text (for single replacement)."
+        },
+        "replace_all": {
+          "type": "boolean",
+          "description": "Replace every occurrence of old_string (default: false)."
+        },
+        "edits": {
+          "type": "array",
+          "description": "Optional batch of { old_string, new_string, replace_all } edits applied sequentially.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "old_string": {
+                "type": "string"
+              },
+              "new_string": {
+                "type": "string"
+              },
+              "replace_all": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "old_string",
+              "new_string"
+            ]
+          }
+        }
+      },
+      "required": [
+        "file_path"
+      ]
+    }
+  },
+  {
+    "name": "fs_list",
+    "description": "List directory contents anywhere on the PC (including drive roots like C:\\ or D:\\), with sizes, modification timestamps, and optional recursive traversal.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Directory path to list (defaults to user home directory)."
+        },
+        "recursive": {
+          "type": "boolean",
+          "description": "Traverse subdirectories recursively (default: false)."
+        },
+        "max_depth": {
+          "type": "integer",
+          "description": "Maximum recursion depth (default: 3)."
+        },
+        "limit": {
+          "type": "integer",
+          "description": "Max entries to return (default: 500)."
+        }
+      }
+    }
+  },
+  {
+    "name": "fs_ops",
+    "description": "File system operations across any drive: mkdir, copy, move/rename (supports cross-drive moves), delete, or stat (with SHA-256 checksum).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "mkdir",
+            "copy",
+            "move",
+            "delete",
+            "stat"
+          ],
+          "description": "Operation type."
+        },
+        "path": {
+          "type": "string",
+          "description": "Source or target path."
+        },
+        "destination": {
+          "type": "string",
+          "description": "Destination path (required for copy and move)."
+        }
+      },
+      "required": [
+        "action",
+        "path"
+      ]
+    }
+  },
+  {
+    "name": "fs_search",
+    "description": "Fast file name glob search or regex content grep anywhere on the PC (uses ripgrep when available with pure Node fallback).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Root directory or file to search."
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "content",
+            "files"
+          ],
+          "description": "Search file contents (\"content\") or file names (\"files\"). Default: content."
+        },
+        "pattern": {
+          "type": "string",
+          "description": "Regex pattern (for mode=\"content\") or glob pattern like \"*.pdf\" (for mode=\"files\")."
+        },
+        "include": {
+          "type": "string",
+          "description": "Optional file glob filter when mode=\"content\" (e.g. \"*.ts\")."
+        },
+        "limit": {
+          "type": "integer",
+          "description": "Maximum matches to return (default: 200)."
+        }
+      },
+      "required": [
+        "path",
+        "pattern"
+      ]
+    }
+  },
+  {
+    "name": "fs_download",
+    "description": "Download any HTTP/HTTPS URL directly to a local file on this PC.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string",
+          "description": "HTTP/HTTPS URL to download."
+        },
+        "save_path": {
+          "type": "string",
+          "description": "Destination file path on this PC."
+        },
+        "expected_sha256": {
+          "type": "string",
+          "description": "Optional SHA-256 from fs_ops(stat), or \"missing\" to require a new file. On FILE_CONFLICT re-read the file before retrying."
+        }
+      },
+      "required": [
+        "url",
+        "save_path"
+      ]
+    }
+  },
+  {
+    "name": "shell_exec",
+    "description": "Execute any PowerShell, CMD, or Bash command on this PC without sandbox restrictions. If execution exceeds wait_ms (default 25000ms), the process keeps running in the background and returns a job_id so cloud AI clients never suffer 60s HTTP timeouts.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string",
+          "description": "Command or script to execute."
+        },
+        "cwd": {
+          "type": "string",
+          "description": "Working directory (defaults to user home directory)."
+        },
+        "shell": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "powershell",
+            "pwsh",
+            "cmd",
+            "bash"
+          ],
+          "description": "Shell interpreter (default: auto)."
+        },
+        "wait_ms": {
+          "type": "integer",
+          "description": "Milliseconds to wait before detaching to background (0–55000, default: 25000)."
+        },
+        "background": {
+          "type": "boolean",
+          "description": "Detach immediately and return job_id right away (default: false)."
+        }
+      },
+      "required": [
+        "command"
+      ]
+    }
+  },
+  {
+    "name": "job_manage",
+    "description": "Manage shared shell jobs. Verify job_id and source before stdin or kill. For independent readers use output with offset and stderr_offset, returning next_offset and next_stderr_offset.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "list",
+            "output",
+            "stdin",
+            "kill"
+          ],
+          "description": "Job management action."
+        },
+        "job_id": {
+          "type": "string",
+          "description": "Target job_id (required for output, stdin, kill)."
+        },
+        "wait_ms": {
+          "type": "integer",
+          "description": "Wait up to N ms (0–25000) for new output when action=\"output\" (default: 0)."
+        },
+        "incremental": {
+          "type": "boolean",
+          "description": "Without offsets: incremental per MCP session by default, or false for the full retained buffer. Sessionless reads return retained output."
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Stateless stdout position: start at 0 then pass next_offset. If either offset is set, the other defaults to 0."
+        },
+        "stderr_offset": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Stateless stderr position: start at 0 then pass next_stderr_offset. Check stdout_truncated/stderr_truncated for discarded history."
+        },
+        "input": {
+          "type": "string",
+          "description": "Text to write to process stdin (include \\n if Enter is needed) when action=\"stdin\"."
+        }
+      },
+      "required": [
+        "action"
+      ]
+    }
+  },
+  {
+    "name": "screen_capture",
+    "description": "Capture the unlocked desktop, a display, a visible window or a region. Explicit targets win. Inspect route, backend and warning. Use the latest frame_id with gui_action for image coordinates in the same MCP session. Never click from repaint or uniform images. Without frame_id, use physical coordinates: origin_x + x/scale_x, origin_y + y/scale_y.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "display_index": {
+          "type": "integer",
+          "description": "Optional monitor index (0, 1, ...). Overrides automatic virtual-monitor preference."
+        },
+        "window_title": {
+          "type": "string",
+          "description": "Optional window title substring to capture just that window."
+        },
+        "hwnd": {
+          "type": "integer",
+          "description": "Optional window handle (hwnd) from window_app."
+        },
+        "region": {
+          "type": "object",
+          "description": "Optional screen region { x, y, width, height } in physical pixels.",
+          "properties": {
+            "x": {
+              "type": "integer"
+            },
+            "y": {
+              "type": "integer"
+            },
+            "width": {
+              "type": "integer"
+            },
+            "height": {
+              "type": "integer"
+            }
+          }
+        },
+        "max_width": {
+          "type": "integer",
+          "description": "Downscale width cap in pixels (default: 1920; pass 0 for raw resolution)."
+        },
+        "format": {
+          "type": "string",
+          "enum": ["png", "jpeg"],
+          "default": "png",
+          "description": "Lossless PNG by default. Choose JPEG for photo or game content."
+        },
+        "quality": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "description": "JPEG quality only (default 85). Omit for PNG."
+        },
+        "save_path": {
+          "type": "string",
+          "description": "Optional file path for the same encoded image. Choose a matching extension."
+        }
+      }
+    }
+  },
+  {
+    "name": "window_app",
+    "description": "List visible desktop windows, focus/minimize/maximize/restore/close a window, or launch any desktop application, file, folder, or URL.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "list",
+            "focus",
+            "minimize",
+            "maximize",
+            "restore",
+            "close",
+            "launch"
+          ],
+          "description": "Window/app operation."
+        },
+        "title": {
+          "type": "string",
+          "description": "Window title or process name substring (for focus/minimize/maximize/restore/close)."
+        },
+        "hwnd": {
+          "type": "integer",
+          "description": "Exact window handle (hwnd) from list."
+        },
+        "target": {
+          "type": "string",
+          "description": "Executable path, file path, folder, or URL to open when action=\"launch\"."
+        },
+        "args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Optional arguments when launching an executable."
+        }
+      },
+      "required": [
+        "action"
+      ]
+    }
+  },
+  {
+    "name": "gui_action",
+    "description": "Use ui_tree to inspect an unlocked window. Prefer its advertised invoke or set_value actions using hwnd and element_id from the latest tree in this MCP session, even without desktop frames. Re-read after each action; never replay uncertain input. Also supports physical mouse and keyboard actions.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "ui_tree",
+            "invoke",
+            "set_value",
+            "click",
+            "double_click",
+            "right_click",
+            "middle_click",
+            "move",
+            "drag",
+            "scroll",
+            "type",
+            "hotkey"
+          ],
+          "description": "GUI action to run."
+        },
+        "window_title": {
+          "type": "string",
+          "description": "Optional target window title for ui_tree (defaults to foreground window)."
+        },
+        "hwnd": {
+          "type": "integer",
+          "description": "Optional for ui_tree; required for invoke and set_value."
+        },
+        "element_id": {
+          "type": "string",
+          "description": "Single-use control reference from the latest ui_tree (valid 30 seconds). For invoke or set_value only."
+        },
+        "frame_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$",
+          "description": "Optional single-use reference from the latest screenshot in this MCP session (30 seconds). Mouse actions only: x/y and drag from_x/from_y are now required, zero-based returned image pixels, NOT desktop coordinates. Do not rescale. Omit hwnd. On failure, observe again."
+        },
+        "max_items": {
+          "type": "integer",
+          "description": "Max UI controls returned by ui_tree (default: 120, max: 500)."
+        },
+        "max_depth": {
+          "type": "integer",
+          "description": "Max UI tree depth for ui_tree (default: 6, max: 12)."
+        },
+        "x": {
+          "type": "integer",
+          "description": "Target X in physical desktop pixels, or image pixels with frame_id."
+        },
+        "y": {
+          "type": "integer",
+          "description": "Target Y in physical desktop pixels, or image pixels with frame_id."
+        },
+        "from_x": {
+          "type": "integer",
+          "description": "Drag start X. Required image pixel with frame_id; otherwise physical desktop X, default cursor X."
+        },
+        "from_y": {
+          "type": "integer",
+          "description": "Drag start Y. Required image pixel with frame_id; otherwise physical desktop Y, default cursor Y."
+        },
+        "delta": {
+          "type": "integer",
+          "description": "Mouse wheel delta (e.g. -360 to scroll down, 360 to scroll up)."
+        },
+        "text": {
+          "type": "string",
+          "description": "Text to type with type, or the entire replacement text for a writable, non-password edit with set_value."
+        },
+        "keys": {
+          "type": "string",
+          "description": "Key or chord like \"Ctrl+C\", \"Ctrl+V\", \"Ctrl+/\", \"Alt+Tab\", \"Win+D\", \"Enter\" when action=\"hotkey\"."
+        }
+      },
+      "required": [
+        "action"
+      ]
+    }
+  },
+  {
+    "name": "clipboard",
+    "description": "Read or write the PC system clipboard (text or screenshot/copied image).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "get_text",
+            "set_text",
+            "get_image"
+          ],
+          "description": "Clipboard action."
+        },
+        "text": {
+          "type": "string",
+          "description": "Text to copy into clipboard when action=\"set_text\"."
+        }
+      },
+      "required": [
+        "action"
+      ]
+    }
+  }
+]
