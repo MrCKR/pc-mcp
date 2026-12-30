@@ -1,7 +1,7 @@
 [
   {
     "name": "mcp_close",
-    "description": "Turn OFF exactly one PC-MCP switch on this host, only when the user explicitly asks. master pauses the service but preserves LAN and public settings; lan disables only the LAN binding; public disables only the tunnel/proxy. Does not exit the app, shut down the PC, or turn anything on. May disconnect you. Use one authenticated, initialized HTTP/SSE request, not a batch. Accepted means scheduled after the reply, not verified complete. Never retry an uncertain result blindly.",
+    "description": "Turn off one PC-MCP switch: master pauses the service while preserving LAN and public settings; lan disables only the LAN binding; public disables only the tunnel or proxy. Does not exit the app or shut down the PC.",
     "inputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -13,13 +13,13 @@
   },
   {
     "name": "mcp_update",
-    "description": "Check or update PC-MCP from its official GitHub stable release only. check queries GitHub; status reads local progress. Windows x64: download caches a verified package, install uses the verified cache and restarts PC-MCP, auto checks/downloads/installs/restarts. Use an initialized HTTP/SSE session for changes. Only install or auto with explicit user authorization. On confirmation_required, STOP, warn the user about losing the temporary public URL, wait for separate explicit approval, then use install with that confirmation_id in this session. Never auto-confirm. No custom URLs, versions or paths.",
+    "description": "Check or update PC-MCP from the official GitHub stable release. check queries GitHub; status reads local progress. Windows x64 supports download, install and auto; Linux exposes check and status.",
     "inputSchema": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
         "action": {"type": "string", "enum": ["check", "status", "download", "install", "auto"]},
-        "confirmation_id": {"type": "string", "pattern": "^[0-9a-f]{32}$", "description": "One-time value for install only, after the user confirms the warning. Do not log or display."}
+        "confirmation_id": {"type": "string", "pattern": "^[0-9a-f]{32}$", "description": "One-time update confirmation identifier."}
       },
       "required": ["action"]
     }
@@ -53,6 +53,11 @@
         }
       }
     }
+  },
+  {
+    "name": "screensaver_dismiss",
+    "description": "Dismiss the Windows screen saver with one minimal mouse wake-up and return the new state.",
+    "inputSchema": {"type":"object","additionalProperties":false,"properties":{}}
   },
   {
     "name": "fs_read",
@@ -299,7 +304,7 @@
   },
   {
     "name": "fs_transfer",
-    "description": "Transfer binary files between the AI's local workspace and this remote PC, without local PC-MCP. Use an initialized HTTP/SSE MCP session. upload = local to remote (supply remote path, size, sha256); download = remote to local (remote path). Use local HTTP tooling with the temporary Bearer token against only the verified returned origin. Do not follow redirects or expose tokens. PUT chunks with Upload-Offset and X-Chunk-SHA256, GET with Range; POST /finish with JSON {sha256} after checking bytes. Use status/list/cancel/resume in this same session. No binary data in tool arguments.",
+    "description": "Transfer binary files between the AI's local workspace and this remote PC. upload sends to a remote path; download reads a remote path. status, list, cancel and resume manage transfer tasks. Data moves through the returned binary HTTP endpoint with chunk hashes, range reads and a final SHA-256 check.",
     "inputSchema": {
       "type": "object",
       "additionalProperties": false,

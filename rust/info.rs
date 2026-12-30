@@ -63,7 +63,7 @@ fn summary() -> Value {
             addresses.push(json!({"interface": interface.name, "address": ip.to_string()}));
         }
     }
-    json!({
+    let mut result = json!({
         "instance_name": hostname, "hostname": hostname,
         "platform": if cfg!(windows) { "win32" } else { env::consts::OS },
         "release": System::kernel_version().unwrap_or_default(),
@@ -74,7 +74,33 @@ fn summary() -> Value {
         "total_ram_gb": gb(system.total_memory()), "free_ram_gb": gb(system.free_memory()),
         "uptime_hours": (System::uptime() as f64 / 36.0).round() / 100.0,
         "ipv4": addresses, "drives": drives(),
-    })
+    });
+    #[cfg(windows)]
+    {
+        result["screensaverActive"] = screensaver_active();
+    }
+    #[cfg(not(windows))]
+    {
+        result["screensaverActive"] = Value::Null;
+    }
+    result
+}
+
+#[cfg(windows)]
+fn screensaver_active() -> Value {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SPI_GETSCREENSAVERRUNNING, SystemParametersInfoW,
+    };
+    let mut active = 0u32;
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETSCREENSAVERRUNNING,
+            0,
+            &mut active as *mut u32 as *mut _,
+            0,
+        )
+    } != 0;
+    if ok { json!(active != 0) } else { Value::Null }
 }
 
 #[cfg(windows)]

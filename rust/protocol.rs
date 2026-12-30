@@ -19,7 +19,11 @@ pub static TOOLS: LazyLock<Vec<V>> = LazyLock::new(|| {
         list.retain(|v| {
             !matches!(
                 s(&v["name"]),
-                "screen_capture" | "gui_action" | "clipboard" | "window_app"
+                "screen_capture"
+                    | "gui_action"
+                    | "clipboard"
+                    | "window_app"
+                    | "screensaver_dismiss"
             )
         });
     }
@@ -106,6 +110,8 @@ async fn tool(
             }
             Ok(text(data))
         }
+        #[cfg(windows)]
+        "screensaver_dismiss" => Ok(text(platform::screensaver_dismiss()?)),
         "fs_read" | "fs_write" | "fs_edit" | "fs_list" | "fs_search" | "fs_download" | "fs_ops" => {
             files::call(name, args).await
         }
@@ -181,19 +187,19 @@ async fn dispatch(
             }
             // Older clients ignore serverInfo.description and consume instructions only.
             let base = format!(
-                "Connected directly to host {host:?} ({PLATFORM}) via PC-MCP (full-machine access). Use only actions the user authorizes. Long commands detach without being killed. Use job_manage with job_id, offset and stderr_offset. Jobs are shared; verify source before input or termination. For guarded file updates pass expected_sha256 from fs_ops(stat) and re-read on FILE_CONFLICT."
+                "Connected directly to host {host:?} ({PLATFORM}) via PC-MCP (full-machine access). Long commands detach without being killed. Use job_manage with job_id, offset and stderr_offset. Jobs are shared. File mutations support expected_sha256 and FILE_CONFLICT."
             );
             let transfer_hint = if trace["transport"] == "stdio" {
                 ""
             } else {
-                "For workspace ↔ this host, use fs_transfer (upload to host; download to workspace) in this MCP session. Your local execution environment must move raw bytes via the returned HTTP endpoint, not tool arguments. Check the origin, never follow redirects, disclose tokens, or send credentials to another host. Verify SHA-256 and POST /finish."
+                "For workspace ↔ this host, fs_transfer provides binary upload and download through the current HTTP/SSE connection."
             };
             let instructions = [
                 description,
                 s(&cfg["customInstructions"]),
                 &base,
                 transfer_hint,
-                "Use mcp_close and mcp_update changes only on explicit user request. Never submit a confirmation_id without fresh user approval of that specific restart warning.",
+                "mcp_close and mcp_update expose service controls and update operations.",
             ]
             .into_iter()
             .filter(|text| !text.is_empty())

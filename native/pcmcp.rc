@@ -1,7 +1,7 @@
 1 ICON "build\\icon.ico"
 1 VERSIONINFO
-FILEVERSION 0,2,3,0
-PRODUCTVERSION 0,2,3,0
+FILEVERSION 0,2,4,0
+PRODUCTVERSION 0,2,4,0
 FILEOS 0x40004L
 FILETYPE 1
 BEGIN
@@ -11,8 +11,8 @@ BEGIN
     BEGIN
       VALUE "ProductName", "PC-MCP"
       VALUE "FileDescription", "PC-MCP native desktop"
-      VALUE "FileVersion", "0.2.3"
-      VALUE "ProductVersion", "0.2.3"
+      VALUE "FileVersion", "0.2.4"
+      VALUE "ProductVersion", "0.2.4"
       VALUE "OriginalFilename", "PC-MCP.exe"
     END
   END

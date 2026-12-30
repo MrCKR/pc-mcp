@@ -21,7 +21,7 @@ int renderFixture(){
         FAILED(p.factory->CreateWicBitmapRenderTarget(raster.Get(),RenderTargetProperties(),&p.target)) ||
         FAILED(p.target->CreateSolidColorBrush(ColorF(ink),&p.brush))) return 1;
     J nic = {{"name","以太网"},{"address","192.168.10.18"},{"netmask","255.255.255.0"}};
-    p.snap = {{"running",true},{"toolCount",17},{"appVersion","0.2.3"},{"lanInterfaces",J::array({nic})},
+    p.snap = {{"running",true},{"toolCount",18},{"appVersion","0.2.4"},{"lanInterfaces",J::array({nic})},
         {"settings",{{"enabled",true},{"instanceName","开发电脑"},{"accessKey","example"},{"allowQueryKey",true},
         {"tunnelMode","none"},{"preferredTunnelMode","quick"},{"lanBinding",nic}}},
         {"tunnel",{{"status","stopped"}}},{"localUrl","http://127.0.0.1:17880/mcp"},{"genericJsonSnippet","sample"},

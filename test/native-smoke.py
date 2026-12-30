@@ -38,7 +38,7 @@ IDS = itertools.count(1)
 NOTIFY = {'jsonrpc': '2.0', 'method': 'notifications/initialized', 'params': {}}
 TOOLS = set('pc_info fs_read fs_write fs_edit fs_list fs_ops fs_search fs_download fs_transfer shell_exec job_manage mcp_update mcp_close'.split())
 if WINDOWS:
-    TOOLS.update(('screen_capture', 'window_app', 'gui_action', 'clipboard'))
+    TOOLS.update(('screen_capture', 'window_app', 'gui_action', 'clipboard', 'screensaver_dismiss'))
 
 
 class Failure(Exception):
@@ -496,6 +496,13 @@ def run(binary, root):
         files(a, work, name)
         jobs(a, b, work)
         print('OK temporary files, shell and independent job logs')
+        if WINDOWS:
+            saver = a.tool('pc_info', action='summary')
+            check('screensaverActive' in saver, 'pc_info missing screensaverActive')
+            dismissed = a.tool('screensaver_dismiss')
+            check(dismissed.get('status') in ('already_clear','dismissed','still_active'), 'screensaver dismiss result')
+            check(isinstance(dismissed.get('screensaverActive'), bool), 'screensaver dismiss state')
+            print('OK screen saver state and dismiss tool')
         sse(a, key)
         a.close()
         ping(port, b.headers)

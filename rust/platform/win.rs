@@ -286,6 +286,47 @@ pub fn autostart(enable: bool) -> Result<()> {
     }
     Ok(())
 }
+
+pub fn screensaver_dismiss() -> Result<V> {
+    use windows_sys::Win32::UI::{
+        Input::KeyboardAndMouse::{MOUSEEVENTF_MOVE, mouse_event},
+        WindowsAndMessaging::{SPI_GETSCREENSAVERRUNNING, SystemParametersInfoW},
+    };
+    let mut before = 0u32;
+    ensure!(
+        unsafe {
+            SystemParametersInfoW(
+                SPI_GETSCREENSAVERRUNNING,
+                0,
+                &mut before as *mut u32 as *mut _,
+                0,
+            )
+        } != 0,
+        "无法读取屏保状态"
+    );
+    if before == 0 {
+        return Ok(json!({"status":"already_clear","screensaverActive":false}));
+    }
+    // This is deliberately one relative pixel move: it can dismiss a normal
+    // screen saver but cannot enter a password or cross the secure desktop.
+    unsafe {
+        mouse_event(MOUSEEVENTF_MOVE, 1, 0, 0, 0);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let mut after = 0u32;
+    ensure!(
+        unsafe {
+            SystemParametersInfoW(
+                SPI_GETSCREENSAVERRUNNING,
+                0,
+                &mut after as *mut u32 as *mut _,
+                0,
+            )
+        } != 0,
+        "无法复查屏保状态"
+    );
+    Ok(json!({"status":if after==0{"dismissed"}else{"still_active"},"screensaverActive":after!=0}))
+}
 fn worker() -> Result<Command> {
     let mut c = Command::new(std::env::current_exe()?);
     c.creation_flags(0x08000000)
