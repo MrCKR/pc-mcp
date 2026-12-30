@@ -203,7 +203,7 @@ async fn ready(app: &App, independent: bool, mutating: bool) -> Result<(V, Plan,
         state = probe().await?;
         ensure!(state["session"] == session, "SESSION_CHANGED");
     }
-    let start = Instant::now();
+    let mut start = Instant::now();
     loop {
         check_enabled(app)?;
         ensure!(state["session"] == session, "SESSION_CHANGED");
@@ -214,7 +214,7 @@ async fn ready(app: &App, independent: bool, mutating: bool) -> Result<(V, Plan,
             return Ok((state, action, waited));
         }
         if action == Plan::WaitForOutput && !checked_device && !changing {
-            let details = display_report(app).await?;
+            let details = app.display.lock().await.sample().await;
             ensure!(
                 details["session"] == session
                     && details["remote"] == false
@@ -234,6 +234,18 @@ async fn ready(app: &App, independent: bool, mutating: bool) -> Result<(V, Plan,
                     details["deviceOwned"] == true && details["devicePresent"] == true,
                     "NO_DISPLAY: 当前没有活动显示输出或已确认的虚拟显示设备。"
                 );
+                ensure!(
+                    details["otherMonitorPresent"] != true,
+                    "NO_DISPLAY: 检测到其他显示器设备，不开启虚拟显示器。"
+                );
+                if automatic::can_activate_on_demand(&details) {
+                    activate_virtual_display(app).await?;
+                    checked_device = true;
+                    waited = true;
+                    start = Instant::now();
+                    state = probe().await?;
+                    continue;
+                }
             }
             checked_device = true;
         }

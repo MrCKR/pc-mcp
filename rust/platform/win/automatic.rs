@@ -62,6 +62,15 @@ fn amyuni_started(info: &V) -> bool {
         && info["deviceError"] == 0
 }
 
+pub(super) const IDLE_CLOSE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum AutoCloseReason {
+    ServicePaused,
+    OtherDisplayPresent,
+    IdleTimeout,
+}
+
 fn resumable(info: &V) -> bool {
     amyuni_started(info)
         && info["canResumeMonitor"] == true
@@ -69,48 +78,42 @@ fn resumable(info: &V) -> bool {
         && info["monitorHealthy"] == false
 }
 
-// This latch lives only in the tray loop. Queries, paused polling and failed
-// probes cannot start a confirmation or rearm an attempted recovery.
-#[derive(Default)]
-pub(super) struct ResumeGate {
-    confirming: Option<u32>,
-    attempted: bool,
+pub(super) fn can_activate_on_demand(report: &V) -> bool {
+    local_console(report)
+        && report["localOutputs"] == 0
+        && report["otherMonitorPresent"] == false
+        && resumable(report)
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum ResumeAction {
-    None,
-    Confirm,
-    Attempt,
-}
-
-impl ResumeGate {
-    pub(super) fn interrupt(&mut self) {
-        self.confirming = None;
+pub(super) fn should_auto_close(
+    report: &V,
+    service_enabled: bool,
+    last_activity: Option<Instant>,
+    now: Instant,
+    idle_limit: Duration,
+) -> Option<AutoCloseReason> {
+    if !known_device(report)
+        || report["legacyDevice"] == true
+        || report["deviceOwned"] != true
+        || report["devicePresent"] != true
+        || report["driverBound"] != true
+        || report["driverStarted"] != true
+        || report["monitorPresent"] != true
+    {
+        return None;
     }
-
-    pub(super) fn poll(&mut self, report: &V, allowed: bool) -> ResumeAction {
-        if report["deviceReady"] == true || report["state"] == "missing" {
-            self.attempted = false;
-        }
-        if !allowed
-            || self.attempted
-            || !local_console(report)
-            || report["localOutputs"] != 0
-            || !resumable(report)
-        {
-            self.interrupt();
-            return ResumeAction::None;
-        }
-        let session = positive(&report["session"]);
-        if self.confirming != session {
-            self.confirming = session;
-            return ResumeAction::Confirm;
-        }
-        self.confirming = None;
-        self.attempted = true;
-        ResumeAction::Attempt
+    if !service_enabled {
+        return Some(AutoCloseReason::ServicePaused);
     }
+    if report["otherMonitorPresent"] == true
+        || report["localOutputs"].as_i64().is_some_and(|n| n > 1)
+    {
+        return Some(AutoCloseReason::OtherDisplayPresent);
+    }
+    if last_activity.is_some_and(|last| now.saturating_duration_since(last) >= idle_limit) {
+        return Some(AutoCloseReason::IdleTimeout);
+    }
+    None
 }
 
 fn output(info: &V, ready: bool) -> Option<Output> {
@@ -180,6 +183,8 @@ pub struct Display {
     epoch: CancellationToken,
     pub(super) failure: Option<i32>,
     pub(super) resume_error: Option<i32>,
+    pub(super) monitor_active: bool,
+    pub(super) last_activity: Option<Instant>,
 }
 
 impl Display {
@@ -195,6 +200,10 @@ impl Display {
     pub async fn close(&mut self) {
         self.invalidate();
         self.failure = None;
+    }
+
+    pub(super) fn touch_activity(&mut self) {
+        self.last_activity = Some(Instant::now());
     }
 
     pub(super) fn candidate(&self) -> Option<CancellationToken> {
@@ -239,6 +248,19 @@ impl Display {
         let present = info["devicePresent"] == true;
         let known = known_device(info);
         let legacy = info["legacyDevice"] == true && info["driverProvider"] == "mtt-legacy";
+        let owned_monitor = known
+            && owned
+            && present
+            && !legacy
+            && info["driverBound"] == true
+            && info["driverStarted"] == true
+            && info["monitorPresent"] == true;
+        self.monitor_active = owned_monitor;
+        if !owned_monitor {
+            self.last_activity = None;
+        } else if self.last_activity.is_none() {
+            self.last_activity = Some(Instant::now());
+        }
         let interactive = info["active"] == true
             && info["unlocked"] == true
             && info["remote"].is_boolean()
@@ -274,17 +296,20 @@ impl Display {
         {
             ("waiting", "等待设备绑定并启动驱动。")
         } else if info["monitorPresent"] != true {
-            ("device-started", "驱动已启动，等待 Windows 枚举监视器。")
+            (
+                "standby",
+                "虚拟显示器已安装，当前默认关闭；仅在无其他显示器且 AI 需要操作桌面时自动开启。",
+            )
         } else if !device_ready {
             ("failed", "监视器已枚举，但未正常启动。")
         } else if !independent {
-            ("device-ready", "监视器已枚举，当前会话未确认独立本地输出。")
+            ("device-ready", "虚拟显示器已开启，当前会话未确认独立本地输出。")
         } else if verified {
-            ("on", "独立虚拟屏已通过两帧实屏与控件响应验证。")
+            ("on", "独立虚拟屏已开启，空闲 10 分钟或接入其他显示器后自动关闭。")
         } else if self.proof.is_some() {
-            ("on", "独立虚拟屏已连接，实屏验证未通过。")
+            ("on", "独立虚拟屏已开启，实屏验证未通过。")
         } else {
-            ("on", "独立虚拟屏已连接，尚未验证实屏。")
+            ("on", "独立虚拟屏已开启，空闲 10 分钟或接入其他显示器后自动关闭。")
         };
         // Mirror the native installer's two repairable unbound failures:
         // MissingDriver or CM_PROB_FAILED_INSTALL (PnP Code 28, not exit 28).
@@ -297,13 +322,17 @@ impl Display {
             && !legacy
             && info["busy"] == false
             && info["displaySupported"] == true
-            && (can_resume
-                || (info["driverBound"] == false
-                    && info["driverStarted"] == false
-                    && info["monitorPresent"] == false
-                    && info["monitorHealthy"] == false
-                    && (state == "missing" || unbound_repair)));
+            && info["driverBound"] == false
+            && info["driverStarted"] == false
+            && info["monitorPresent"] == false
+            && info["monitorHealthy"] == false
+            && (state == "missing" || unbound_repair);
         let can_remove = interactive && known && owned && present;
+        let can_close = interactive
+            && owned_monitor
+            && info["busy"] == false
+            && info["displaySupported"] == true
+            && info["canCloseMonitor"] == true;
         // Do not infer a usable interactive desktop from a healthy PnP node.
         let desktop_state = if info["active"] == false {
             "inactive"
@@ -323,7 +352,7 @@ impl Display {
         }
         let mut report = json!({"state":state,"note":note,"canInstallDevice":can_install,
             "deviceReady":device_ready,"desktopState":desktop_state,"restartRequired":self.failure.is_some_and(restart),
-            "canRemoveDevice":can_remove,"independentOutput":independent,
+            "canRemoveDevice":can_remove,"canCloseMonitor":can_close,"independentOutput":independent,
             "verified":verified,"verification":self.proof});
         // Never expose the native path/adapter identity, even in diagnostics.
         for key in [
@@ -353,6 +382,7 @@ impl Display {
             "canResumeMonitor",
             "monitorPresent",
             "monitorHealthy",
+            "otherMonitorPresent",
             "deviceError",
         ] {
             if let Some(value) = info.get(key) {
@@ -373,9 +403,9 @@ impl Display {
             && let Some(code) = self.resume_error
         {
             report["resume_error"] = driver_diagnostic(code);
-            if state == "device-started" {
+            if state == "standby" {
                 report["note"] = json!(format!(
-                    "驱动已启动，自动恢复监视器失败：{}",
+                    "驱动已待命，上次按需开启虚拟屏失败：{}",
                     display_error(Some(code))
                 ));
             }
@@ -393,6 +423,7 @@ mod tests {
         json!({"session":2,"console":2,"remote":false,"active":true,"unlocked":true,"localConsole":true,
             "monitors":1,"localOutputs":0,"staged":true,"busy":false,"ownedPath":false,"outputId":"",
             "displaySupported":true,"driverProvider":"amyuni","legacyDevice":false,"canResumeMonitor":false,
+            "canCloseMonitor":false,"otherMonitorPresent":false,
             "devicePresent":false,"deviceOwned":false,"driverBound":false,"driverStarted":false,
             "monitorPresent":false,"monitorHealthy":false,"deviceError":0})
     }
@@ -405,6 +436,7 @@ mod tests {
             "driverStarted",
             "monitorPresent",
             "monitorHealthy",
+            "canCloseMonitor",
             "ownedPath",
         ] {
             info[key] = json!(true);
@@ -460,6 +492,7 @@ mod tests {
     fn missing_monitor() -> V {
         let mut info = connected();
         info["canResumeMonitor"] = json!(true);
+        info["canCloseMonitor"] = json!(false);
         info["localOutputs"] = json!(0);
         info["monitorPresent"] = json!(false);
         info["monitorHealthy"] = json!(false);
@@ -496,6 +529,7 @@ mod tests {
                 let status = d.observe(&changed);
                 assert_eq!(status["canInstallDevice"], false, "{key}");
                 assert_eq!(status["canRemoveDevice"], false, "{key}");
+                assert_eq!(status["canCloseMonitor"], false, "{key}");
                 assert_eq!(status["independentOutput"], false, "{key}");
             }
             for provider in ["unknown", "mtt-legacy", "foreign"] {
@@ -504,26 +538,30 @@ mod tests {
                 let status = d.observe(&changed);
                 assert_eq!(status["canInstallDevice"], false);
                 assert_eq!(status["canRemoveDevice"], false);
+                assert_eq!(status["canCloseMonitor"], false);
                 assert_eq!(status["deviceReady"], false);
             }
         }
     }
 
     #[test]
-    fn only_the_owned_started_amyuni_on_the_local_console_can_resume() {
+    fn on_demand_activation_requires_standby_amyuni_and_zero_other_displays() {
         let mut d = Display::default();
         let info = missing_monitor();
         let status = d.observe(&info);
-        assert_eq!(status["state"], "device-started");
-        assert_eq!(status["canInstallDevice"], true);
+        assert_eq!(status["state"], "standby");
+        assert_eq!(status["canInstallDevice"], false);
+        assert_eq!(status["canRemoveDevice"], true);
+        assert_eq!(status["canCloseMonitor"], false);
         assert_eq!(status["deviceReady"], false);
-        let mut gate = ResumeGate::default();
+        assert!(can_activate_on_demand(&status));
         for (key, val) in [
             ("displaySupported", json!(false)),
             ("legacyDevice", json!(true)),
             ("driverProvider", json!("mtt-legacy")),
             ("driverProvider", json!("unknown")),
             ("canResumeMonitor", json!(false)),
+            ("otherMonitorPresent", json!(true)),
             ("busy", json!(true)),
             ("staged", json!(false)),
             ("devicePresent", json!(false)),
@@ -546,78 +584,114 @@ mod tests {
                 let mut changed = info.clone();
                 changed[key] = invalid;
                 let blocked = d.observe(&changed);
-                assert_eq!(gate.poll(&status, true), ResumeAction::Confirm);
-                assert_eq!(gate.poll(&blocked, true), ResumeAction::None, "{key}");
+                assert!(!can_activate_on_demand(&blocked), "{key}");
             }
         }
     }
 
     #[test]
-    fn resume_requires_consecutive_tray_samples_and_never_loops_on_error() {
+    fn auto_close_handles_idle_timeout_other_monitors_and_service_pause() {
         let mut d = Display::default();
-        let info = missing_monitor();
-        let status = d.observe(&info);
-        let mut gate = ResumeGate::default();
-        // A disabled, elevated or busy tray breaks the confirmation sequence.
-        assert_eq!(gate.poll(&status, true), ResumeAction::Confirm);
-        assert_eq!(gate.poll(&status, false), ResumeAction::None);
-        for _ in 0..5 {
-            d.observe(&info);
-        }
-        assert_eq!(gate.poll(&status, true), ResumeAction::Confirm);
-        assert_eq!(gate.poll(&status, true), ResumeAction::Attempt);
+        let standby = d.observe(&missing_monitor());
+        let now = Instant::now();
+        assert_eq!(
+            should_auto_close(&standby, true, Some(now), now + IDLE_CLOSE_TIMEOUT, IDLE_CLOSE_TIMEOUT),
+            None
+        );
+
+        let active = d.observe(&connected());
+        assert_eq!(active["state"], "on");
+        assert_eq!(active["canCloseMonitor"], true);
+        assert_eq!(
+            should_auto_close(
+                &active,
+                true,
+                Some(now),
+                now + IDLE_CLOSE_TIMEOUT - Duration::from_secs(1),
+                IDLE_CLOSE_TIMEOUT,
+            ),
+            None
+        );
+        assert_eq!(
+            should_auto_close(
+                &active,
+                true,
+                Some(now),
+                now + IDLE_CLOSE_TIMEOUT,
+                IDLE_CLOSE_TIMEOUT,
+            ),
+            Some(AutoCloseReason::IdleTimeout)
+        );
+        assert_eq!(
+            should_auto_close(&active, false, Some(now), now, IDLE_CLOSE_TIMEOUT),
+            Some(AutoCloseReason::ServicePaused)
+        );
+
+        let mut with_physical = connected();
+        with_physical["otherMonitorPresent"] = json!(true);
+        assert_eq!(
+            should_auto_close(
+                &d.observe(&with_physical),
+                true,
+                Some(now),
+                now,
+                IDLE_CLOSE_TIMEOUT,
+            ),
+            Some(AutoCloseReason::OtherDisplayPresent)
+        );
+
+        let mut two_outputs = connected();
+        two_outputs["localOutputs"] = json!(2);
+        assert_eq!(
+            should_auto_close(
+                &d.observe(&two_outputs),
+                true,
+                Some(now),
+                now,
+                IDLE_CLOSE_TIMEOUT,
+            ),
+            Some(AutoCloseReason::OtherDisplayPresent)
+        );
+
         d.resume_error = Some(27);
-        let failure = d.observe(&info);
-        assert_eq!(failure["state"], "device-started");
-        assert_eq!(failure["devicePresent"], true);
-        assert_eq!(failure["deviceError"], 0);
+        let failure = d.observe(&missing_monitor());
+        assert_eq!(failure["state"], "standby");
         assert_eq!(failure["resume_error"]["message"], display_error(Some(27)));
-        for interrupted in [
-            V::Null,
-            failure,
-            json!({"remote":true}),
-            json!({"localOutputs":1}),
-        ] {
-            gate.interrupt();
-            assert_eq!(gate.poll(&interrupted, false), ResumeAction::None);
-            assert_eq!(gate.poll(&status, true), ResumeAction::None);
-        }
-        for end in [connected(), headless()] {
-            assert_eq!(gate.poll(&d.observe(&end), false), ResumeAction::None);
-            assert!(d.observe(&info)["resume_error"].is_null());
-            assert_eq!(gate.poll(&status, true), ResumeAction::Confirm);
-            assert_eq!(gate.poll(&status, true), ResumeAction::Attempt);
-        }
+        d.observe(&connected());
+        assert!(d.observe(&missing_monitor())["resume_error"].is_null());
     }
 
     #[test]
     fn successful_process_exit_is_not_a_device_postcondition() {
         let mut d = Display::default();
-        let mut info = missing_monitor();
-        for present in [false, true] {
-            info["monitorPresent"] = json!(present);
-            let status = d.observe(&info);
-            for code in [0, 7, 25, 26, 27, 28, 29, 30, 31] {
-                assert!(confirm_change("--install-driver", Some(code), b"", &status).is_err());
-            }
-            assert!(confirm_change("--remove-device", Some(0), b"", &status).is_err());
+        let standby = d.observe(&missing_monitor());
+        assert!(confirm_change("--install-driver", Some(0), b"", &standby).is_ok());
+        assert!(confirm_change("--close-monitor", Some(0), b"", &standby).is_ok());
+        assert!(confirm_change("--remove-device", Some(0), b"", &standby).is_err());
+        for code in [7, 25, 26, 27, 28, 29, 30, 31] {
+            assert!(confirm_change("--install-driver", Some(code), b"", &standby).is_err());
+            assert!(confirm_change("--close-monitor", Some(code), b"", &standby).is_err());
         }
-        info["deviceError"] = json!(0x500e0000);
-        let pending = d.observe(&info);
+        let active = d.observe(&connected());
+        assert!(confirm_change("--install-driver", Some(0), b"", &active).is_err());
+        assert!(confirm_change("--close-monitor", Some(0), b"", &active).is_err());
+        assert!(confirm_change("--remove-device", Some(0), b"", &active).is_err());
+
+        let mut pending_info = missing_monitor();
+        pending_info["deviceError"] = json!(0x500e0000);
+        let pending = d.observe(&pending_info);
         assert!(
             confirm_change("--install-driver", Some(0), b"", &pending)
                 .unwrap_err()
                 .to_string()
                 .contains("Code 14")
         );
-        let ready = d.observe(&connected());
-        assert!(confirm_change("--install-driver", Some(0), b"", &ready).is_ok());
-        assert!(confirm_change("--install-driver", Some(7), b"", &ready).is_err());
         let removed = d.observe(&headless());
         assert!(confirm_change("--remove-device", Some(0), b"", &removed).is_ok());
         assert!(confirm_change("--remove-device", Some(11), b"", &removed).is_err());
         assert!(confirm_change("--remove-device", Some(0), b"", &V::Null).is_err());
         assert!(confirm_change("--install-driver", Some(0), b"", &removed).is_err());
+        assert!(confirm_change("--close-monitor", Some(0), b"", &removed).is_err());
     }
 
     #[test]
@@ -680,7 +754,7 @@ mod tests {
         assert_eq!(d.observe(&info)["state"], "waiting");
         info["driverBound"] = json!(true);
         info["driverStarted"] = json!(true);
-        assert_eq!(d.observe(&info)["state"], "device-started");
+        assert_eq!(d.observe(&info)["state"], "standby");
         info["monitorPresent"] = json!(true);
         let unhealthy = d.observe(&info);
         assert_eq!(unhealthy["state"], "failed");

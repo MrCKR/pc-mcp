@@ -235,6 +235,10 @@ impl App {
                 })
                 .await;
         }
+        #[cfg(windows)]
+        if old["enabled"] != next["enabled"] && next["enabled"] != true {
+            self.display_wake.notify_one();
+        }
         self.revision.fetch_add(1, Ordering::SeqCst);
         let mut ack = self.applied.subscribe();
         let seq = self.dirty.fetch_add(1, Ordering::SeqCst) + 1;
@@ -339,6 +343,8 @@ impl App {
         self.tunnels.stop().await;
         self.hub.shutdown().await;
         self.jobs.shutdown();
+        #[cfg(windows)]
+        platform::shutdown_display(self).await;
         #[cfg(windows)]
         self.display.lock().await.close().await;
     }

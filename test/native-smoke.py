@@ -399,7 +399,7 @@ def admin(port, proxy, key, name, proc, work):
     check('description' not in info['serverInfo'] and profile['customInstructions'] not in info['instructions']
           and profile['description'] not in info['instructions'] and 'job_manage' in info['instructions'], 'clear optional fields')
     print('OK profile: name, description and multiline instructions over HTTP and stdio')
-    for forbidden in ('display_install','display_remove','display_resume','resume_monitor','display_arm','display_start','display_stop','display_retry','download_update','open_update_folder','install_update','quit_app','open_admin'):
+    for forbidden in ('display_install','display_close','display_remove','display_resume','resume_monitor','display_arm','display_start','display_stop','display_retry','download_update','open_update_folder','install_update','quit_app','open_admin'):
         request(port, ADMIN, {'action':forbidden}, headers=auth, status=400)
     request(port, ADMIN, {'action':'status'}, headers={'Cookie':auth['Cookie']}, status=403)
     request(port, ADMIN, {'action':'status'}, headers={**auth,'X-Forwarded-For':'192.0.2.1'}, status=404)

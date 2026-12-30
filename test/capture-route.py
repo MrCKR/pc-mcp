@@ -45,10 +45,10 @@ with tempfile.TemporaryDirectory(prefix='pcmcp-capture-qa-') as root:
     report=tool('pc_info',{'action':'display_status'})
     assert not report['isError']
     current=json.loads(report['content'][0]['text'])
-    assert current['session']==status['session'] and not current['canInstallDevice'] and not current['canRemoveDevice']
+    assert current['session']==status['session'] and not current['canInstallDevice'] and not current['canRemoveDevice'] and not current['canCloseMonitor']
     assert not current['verified'] and 'outputId' not in current
     assert all(isinstance(current[k],bool) for k in ['devicePresent','deviceOwned','driverBound','driverStarted','monitorPresent',
-                                                   'monitorHealthy','legacyDevice','displaySupported','canResumeMonitor'])
+                                                   'monitorHealthy','legacyDevice','displaySupported','canResumeMonitor','canCloseMonitor','otherMonitorPresent'])
     assert current['driverProvider'] in ('amyuni','unknown','mtt-legacy') and 'compatDriver' not in current
     assert not current['deviceReady'] or current['monitorHealthy']
     for old_mode in ('--auto','--standby','--auto-rdp','--verify-compat'):

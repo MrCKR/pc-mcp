@@ -12,7 +12,7 @@ use windows_sys::Win32::{
     Storage::FileSystem::WriteFile,
     System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE},
     UI::{
-        Shell::{IsUserAnAdmin, ShellExecuteW},
+        Shell::ShellExecuteW,
         WindowsAndMessaging::{FindWindowW, PostMessageW, SW_SHOWNORMAL, WM_APP},
     },
 };
@@ -22,7 +22,6 @@ unsafe extern "C" {
     fn pcmcp_capture(argc: i32, argv: *const *const c_char) -> i32;
     fn pcmcp_display(argc: i32, argv: *const *const u16, dir: *const u16) -> i32;
     fn pcmcp_driver_staged() -> i32;
-    fn pcmcp_local_output_count() -> i32;
     fn pcmcp_check_display_folder(path: *const u16) -> i32;
     fn pcmcp_automation() -> i32;
     fn pcmcp_desktop_worker() -> i32;
@@ -155,6 +154,7 @@ pub fn helper(args: &[String]) -> Option<i32> {
                         | "--verify-driver"
                         | "--license"
                         | "--resume-monitor"
+                        | "--close-monitor"
                         | "--install-driver"
                         | "--install-elevated"
                         | "--remove-device"
@@ -217,9 +217,6 @@ pub fn show_existing() {
 pub fn tray(app: &Arc<App>) -> Result<()> {
     TRAY.set((Arc::downgrade(app), tokio::runtime::Handle::current()))
         .map_err(|_| anyhow::anyhow!("Tray already running"))?;
-    // Own exactly one monitor loop for this interactive tray instance, even
-    // when the flyout is hidden. Server/stdio clients never start this loop.
-    tokio::spawn(monitor_display(app.clone()));
     let code = unsafe { pcmcp_tray() };
     app.stop.cancel();
     ensure!(code == 0, "Cannot start Windows tray: {code}");
@@ -610,6 +607,7 @@ pub async fn desktop(app: &App, name: &str, args: &V, session: &str) -> Result<V
         history.record_frame(session, &meta);
         history.frames.issue(session, epoch, &target, &mut meta)?;
         history.observe(session, layout, preferred);
+        touch_display_activity(app).await;
         return Ok(image(meta, encoded));
     }
     let frame = if framed {
@@ -689,6 +687,9 @@ pub async fn desktop(app: &App, name: &str, args: &V, session: &str) -> Result<V
             result.insert("preferred_bounds".into(), bounds.clone());
         }
         result.insert("waited_for_output".to_string(), waited);
+    }
+    if name != "clipboard" {
+        touch_display_activity(app).await;
     }
     if name == "clipboard" && v["has_image"] == true {
         let png = v
@@ -901,9 +902,111 @@ pub async fn display_report(app: &App) -> Result<V> {
     {
         report["canInstallDevice"] = json!(false);
         report["canRemoveDevice"] = json!(false);
+        report["canCloseMonitor"] = json!(false);
         report["canResumeMonitor"] = json!(false);
     }
     Ok(report)
+}
+
+pub fn start_display_monitor(app: Arc<App>) {
+    tokio::spawn(monitor_display(app));
+}
+
+async fn touch_display_activity(app: &App) {
+    let mut d = app.display.lock().await;
+    if d.monitor_active {
+        d.touch_activity();
+    }
+}
+
+async fn activate_virtual_display(app: &App) -> Result<()> {
+    let _change = DEVICE_CHANGE.lock().await;
+    let before = app.display.lock().await.sample().await;
+    if before["localOutputs"].as_i64().is_some_and(|n| n > 0) {
+        return Ok(());
+    }
+    ensure!(
+        before["otherMonitorPresent"] != true,
+        "NO_DISPLAY: 检测到其他显示器设备，不开启虚拟显示器。"
+    );
+    ensure!(
+        automatic::can_activate_on_demand(&before),
+        "NO_DISPLAY: 当前状态不允许按需开启虚拟显示器。"
+    );
+    let run = async {
+        worker()?
+            .args(["--display-helper", "--resume-monitor"])
+            .output()
+            .await
+            .map_err(anyhow::Error::from)
+    };
+    let result = tokio::select! {
+        biased;
+        _ = app.stop.cancelled() => bail!("PC-MCP stopped"),
+        res = timeout(Duration::from_secs(30), run) => res,
+    };
+    let code = match result {
+        Ok(Ok(out)) if out.status.success() => None,
+        Ok(Ok(out)) => Some(out.status.code().unwrap_or(-1)),
+        Ok(Err(_)) => Some(-1),
+        Err(_) => Some(31),
+    };
+    let mut d = app.display.lock().await;
+    let after = d.sample().await;
+    if code.is_none() && after["monitorPresent"] == true {
+        d.resume_error = None;
+        d.touch_activity();
+        drop(d);
+        app.display_wake.notify_one();
+        return Ok(());
+    }
+    if after["localOutputs"].as_i64().is_some_and(|n| n > 0) {
+        d.resume_error = None;
+        return Ok(());
+    }
+    d.resume_error = code.or(Some(29));
+    bail!(
+        "VIRTUAL_DISPLAY_FAILED: {}",
+        display_error(d.resume_error)
+    )
+}
+
+async fn close_virtual_display(app: &App) -> Result<V> {
+    let _change = DEVICE_CHANGE.lock().await;
+    let before = app.display.lock().await.sample().await;
+    if before["monitorPresent"] != true {
+        return Ok(before);
+    }
+    ensure!(
+        automatic::known_device(&before)
+            && before["deviceOwned"] == true
+            && before["devicePresent"] == true
+            && before["legacyDevice"] == false
+            && before["driverBound"] == true
+            && before["driverStarted"] == true,
+        "当前虚拟显示设备状态不支持关闭监视器"
+    );
+    app.display.lock().await.close().await;
+    let run = async {
+        worker()?
+            .args(["--display-helper", "--close-monitor"])
+            .output()
+            .await
+            .map_err(anyhow::Error::from)
+    };
+    let output = timeout(Duration::from_secs(15), run)
+        .await
+        .context("关闭虚拟显示器超时")??;
+    let status = app.display.lock().await.sample().await;
+    confirm_change("--close-monitor", output.status.code(), &output.stderr, &status)?;
+    Ok(status)
+}
+
+pub async fn shutdown_display(app: &App) {
+    if !app.display.lock().await.monitor_active {
+        return;
+    }
+    let _ = timeout(Duration::from_secs(8), close_virtual_display(app)).await;
 }
 
 async fn verify_console(app: &App, epoch: CancellationToken) {
@@ -940,77 +1043,80 @@ async fn verify_console(app: &App, epoch: CancellationToken) {
     }
 }
 
-// Only the interactive tray owns this latch and calls the non-elevating worker.
-// Neither status queries nor desktop operations can request or arm recovery.
+// Auto-close and verification loop. Never activates a virtual display on its
+// own; activation happens strictly on demand when AI calls a desktop tool with
+// no physical or third-party monitor present.
 async fn monitor_display(app: Arc<App>) {
-    use automatic::{ResumeAction, ResumeGate};
-    let mut resume = ResumeGate::default();
-    let mut delay = Duration::from_secs(3);
+    let mut initial_checked = false;
     loop {
-        tokio::select! {
-            _ = app.stop.cancelled() => return,
-            _ = tokio::time::sleep(delay) => {},
-            _ = app.display_wake.notified() => resume.interrupt(),
+        if app.stop.is_cancelled() {
+            return;
         }
-        delay = Duration::from_secs(30);
-        if !display_enabled(&app) || changing_device() {
-            resume.interrupt();
-            app.display.lock().await.close().await;
-            continue;
-        }
-        let count = tokio::task::spawn_blocking(|| unsafe { pcmcp_local_output_count() })
-            .await
-            .unwrap_or(-1);
-        if !matches!(count, 0 | 1) {
-            resume.interrupt();
-            app.display.lock().await.close().await;
-            continue;
-        }
-        let (report, epoch) = {
-            let mut d = app.display.lock().await;
-            (d.sample().await, d.candidate())
-        };
-        if count == 1 {
-            resume.poll(&report, false);
-            if let Some(epoch) = epoch {
-                verify_console(&app, epoch).await;
+        let (active, wait) = {
+            let d = app.display.lock().await;
+            if d.monitor_active {
+                let remaining = d
+                    .last_activity
+                    .map(|t| {
+                        automatic::IDLE_CLOSE_TIMEOUT
+                            .saturating_sub(Instant::now().saturating_duration_since(t))
+                    })
+                    .unwrap_or(Duration::from_secs(15));
+                (true, remaining.min(Duration::from_secs(15)).max(Duration::from_secs(1)))
+            } else {
+                (false, Duration::from_secs(30))
             }
-            continue;
-        }
-        let Ok(_change) = DEVICE_CHANGE.try_lock() else {
-            resume.interrupt();
-            continue;
         };
-        let allowed = display_enabled(&app) && unsafe { IsUserAnAdmin() } == 0;
-        match resume.poll(&report, allowed) {
-            ResumeAction::None => continue,
-            ResumeAction::Confirm => {
-                delay = Duration::from_secs(3);
+        if !active && initial_checked {
+            tokio::select! {
+                _ = app.stop.cancelled() => return,
+                _ = app.display_wake.notified() => {},
+            }
+        } else if !active {
+            initial_checked = true;
+            let staged = tokio::task::spawn_blocking(|| unsafe { pcmcp_driver_staged() == 1 })
+                .await
+                .unwrap_or(false);
+            if !staged {
                 continue;
             }
-            ResumeAction::Attempt => {}
+            if !changing_device() {
+                let _ = app.display.lock().await.sample().await;
+            }
+            continue;
+        } else {
+            tokio::select! {
+                _ = app.stop.cancelled() => return,
+                _ = tokio::time::sleep(wait) => {},
+                _ = app.display_wake.notified() => {},
+            }
         }
-        // Marked attempted before spawning. A timeout, denial or failed launch
-        // must not cause another attempt while the same monitor is absent.
-        let run = async {
-            worker()?
-                .args(["--display-helper", "--resume-monitor"])
-                .output()
-                .await
-                .map_err(anyhow::Error::from)
+        if app.stop.is_cancelled() || changing_device() {
+            continue;
+        }
+        let (report, epoch, last_activity) = {
+            let mut d = app.display.lock().await;
+            let report = d.sample().await;
+            (report, d.candidate(), d.last_activity)
         };
-        let error = tokio::select! {
-            biased;
-            _ = app.stop.cancelled() => return,
-            result = timeout(Duration::from_secs(45), run) => match result {
-                Ok(Ok(out)) if out.status.success() => None,
-                Ok(Ok(out)) => Some(out.status.code().unwrap_or(-1)),
-                Ok(Err(_)) => Some(-1),
-                Err(_) => Some(31),
-            },
-        };
-        app.display.lock().await.resume_error = error;
-        delay = Duration::from_secs(3);
+        let service_enabled = display_enabled(&app);
+        if automatic::should_auto_close(
+            &report,
+            service_enabled,
+            last_activity,
+            Instant::now(),
+            automatic::IDLE_CLOSE_TIMEOUT,
+        )
+        .is_some()
+        {
+            let _ = close_virtual_display(&app).await;
+            continue;
+        }
+        if service_enabled && report["monitorPresent"] == true && report["localOutputs"] == 1
+            && let Some(epoch) = epoch
+        {
+            verify_console(&app, epoch).await;
+        }
     }
 }
 
@@ -1020,8 +1126,12 @@ fn device_command(request: &V, status: &V) -> Result<Option<&'static str>> {
         "Unexpected display arguments"
     );
     match s(&request["action"]) {
-        "display_install" if status["deviceReady"] == true => Ok(None),
+        "display_install" if status["state"] == "standby" || status["deviceReady"] == true => {
+            Ok(None)
+        }
         "display_install" if status["canInstallDevice"] == true => Ok(Some("--install-driver")),
+        "display_close" if status["state"] == "standby" => Ok(None),
+        "display_close" if status["canCloseMonitor"] == true => Ok(Some("--close-monitor")),
         "display_remove" if status["canRemoveDevice"] == true => Ok(Some("--remove-device")),
         _ => bail!("当前设备或会话状态不允许此操作"),
     }
@@ -1062,8 +1172,28 @@ fn confirm_change(command: &str, code: Option<i32>, stderr: &[u8], status: &V) -
     }
     if command == "--install-driver" {
         ensure!(
-            status["deviceReady"] == true,
-            "无法确认虚拟显示设备和监视器已正常启动：{}",
+            automatic::known_device(status)
+                && status["deviceOwned"] == true
+                && status["devicePresent"] == true
+                && status["legacyDevice"] == false
+                && status["driverBound"] == true
+                && status["driverStarted"] == true
+                && status["monitorPresent"] == false
+                && status["deviceError"] == 0,
+            "无法确认虚拟显示驱动已安装并处于默认关闭待命状态：{}",
+            s(&status["note"])
+        );
+    } else if command == "--close-monitor" {
+        ensure!(
+            automatic::known_device(status)
+                && status["deviceOwned"] == true
+                && status["devicePresent"] == true
+                && status["legacyDevice"] == false
+                && status["driverBound"] == true
+                && status["driverStarted"] == true
+                && status["monitorPresent"] == false
+                && status["deviceError"] == 0,
+            "无法确认虚拟显示器已关闭：{}",
             s(&status["note"])
         );
     } else {
@@ -1155,7 +1285,7 @@ fn display_error(code: Option<i32>) -> String {
 pub async fn local_action(app: &App, p: &V) -> Result<V> {
     match s(&p["action"]) {
         "display_status" => display_report(app).await,
-        "display_install" | "display_remove" => change_device(app, p).await,
+        "display_install" | "display_close" | "display_remove" => change_device(app, p).await,
         "open_admin" => {
             let url = format!("http://127.0.0.1:{}/__admin/", app.get()["port"]);
             let result = unsafe {
@@ -1234,9 +1364,10 @@ mod tests {
 
     #[test]
     fn device_changes_use_only_fixed_explicit_commands() {
-        let status = json!({"state":"failed","canInstallDevice":true,"canRemoveDevice":true});
+        let status = json!({"state":"failed","canInstallDevice":true,"canCloseMonitor":true,"canRemoveDevice":true});
         for (action, command) in [
             ("display_install", "--install-driver"),
+            ("display_close", "--close-monitor"),
             ("display_remove", "--remove-device"),
         ] {
             let request = json!({"action":action});
@@ -1252,6 +1383,7 @@ mod tests {
             "display_status",
             "display_resume",
             "--resume-monitor",
+            "--close-monitor",
             "--install-elevated",
         ] {
             assert!(device_command(&json!({"action":action}), &status).is_err());
@@ -1263,6 +1395,30 @@ mod tests {
                 "extra".into()
             ]),
             Some(1)
+        );
+        assert_eq!(
+            helper(&[
+                "--display-helper".into(),
+                "--close-monitor".into(),
+                "extra".into()
+            ]),
+            Some(1)
+        );
+        assert_eq!(
+            device_command(
+                &json!({"action":"display_install"}),
+                &json!({"state":"standby"})
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            device_command(
+                &json!({"action":"display_close"}),
+                &json!({"state":"standby"})
+            )
+            .unwrap(),
+            None
         );
         for state in ["on", "device-ready"] {
             assert!(

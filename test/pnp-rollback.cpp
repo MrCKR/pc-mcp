@@ -148,5 +148,28 @@ int main() {
         check([&](int){auto s=ready;s.*flag=!bool(s.*flag);return s;},Ok,IdentityMismatch,0);
     }
     check([&](int){auto s=withScreen;s.healthy=false;s.error=MonitorFault;return s;},Ok,MonitorFault,0);
-    std::puts("OK: Amyuni delayed arrival, no duplicate additions, restart, bad children, foreign and legacy adapters");
+
+    // waitStarted confirms adapter standby without adding any monitor.
+    {
+        int n=0;
+        assert(amyuni::waitStarted([&]{auto s=ready;if(n++<2){s.started=false;s.error=NoOutput;}return s;},[]{})==Ok);
+        assert(amyuni::waitStarted([&]{auto s=ready;s.started=false;s.error=NoOutput;return s;},[]{})==NoOutput);
+        assert(amyuni::waitStarted([&]{auto s=ready;s.owned=false;return s;},[]{})==IdentityMismatch);
+        assert(amyuni::waitStarted([&]{auto s=ready;s.error=RestartPending;return s;},[]{})==RestartPending);
+    }
+
+    // removeMonitor detaches once on our own adapter and is idempotent when already off.
+    auto checkRemove=[&](auto sample,int answer,int expected,int requests){
+        int n=0,removes=0;
+        int result=amyuni::removeMonitor([&]{return sample(n++);},[&](DEVINST id){assert(id==72);++removes;return answer;},[]{});
+        assert(result==expected && removes==requests);
+    };
+    checkRemove([&](int){return ready;},Ok,Ok,0);
+    checkRemove([&](int t){return t>=2?ready:withScreen;},Ok,Ok,1);
+    checkRemove([&](int){return withScreen;},Ok,MonitorTimeout,1);
+    checkRemove([&](int){return withScreen;},AddMonitorFailed,AddMonitorFailed,1);
+    checkRemove([&](int t){auto s=withScreen;if(t==1)s.adapter=80;return s;},Ok,IdentityMismatch,1);
+    checkRemove([&](int){auto s=withScreen;s.owned=false;return s;},Ok,IdentityMismatch,0);
+    checkRemove([&](int){auto s=withScreen;s.legacy=true;return s;},Ok,IdentityMismatch,0);
+    std::puts("OK: Amyuni standby, on-demand add, detach, restart, bad children, foreign and legacy adapters");
 }

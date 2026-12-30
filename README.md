@@ -1,8 +1,12 @@
-# PC-MCP 0.2.4 原生版
+# PC-MCP 0.2.5 原生版
 
 PC-MCP 使用 Rust 提供 MCP、Web 管理和后台作业，Windows 托盘由 Win32 + Direct2D / DirectWrite 绘制。Windows x64 分发一个 EXE，Linux x86_64 分发一个 ELF。普通运行无需安装 Electron、Node.js、WebView2、.NET、VC++ 运行库或浏览器引擎。只有打开高级 Web 控制台时才使用用户已有的浏览器。
 
 > **权限边界**：连接密码和 OAuth 授权代表程序所用账户的机器操作权限，包括文件、命令和桌面。请用普通账户运行，仅授权可信客户端。默认只绑定本机回环地址，局域网与公网为独立开关。局域网 HTTP 是明文；建议优先复制带 Bearer 请求头的 JSON，避免把含密码的直连网址放入日志、截图或聊天。
+
+## 虚拟显示器默认关闭与按需启停
+
+Windows 虚拟显示器现在**永远默认不开启**（安装驱动后、重启电脑后和仅启动 PC-MCP 时均处于待命关闭状态）。不新增给 AI 的虚拟屏开关工具；仅在本机**确实没有任何物理显示器或其他第三方虚拟显示器**，且 AI 真实调用需要显示输出的桌面操作时，由 PC-MCP 底层自动按需开启（同时放开非管理员进程限制）。连续 10 分钟无桌面操作、检测到其他显示器接入、服务暂停或退出时自动关闭；托盘设置页也提供「关闭虚拟屏」按钮随时主动关闭。详见[虚拟显示器说明](docs/virtual-display.md)。
 
 ## 屏保状态和解除工具
 
@@ -46,9 +50,9 @@ Windows `pc_info` 增加 `screensaverActive`，并新增无参数的 `screensave
 
 只需要在**远端**运行新版 PC-MCP。AI 使用 `fs_transfer` 申请单文件任务，再用本机已有 HTTP 能力上传或下载。文件字节不进入模型对话，不需要本机安装 PC-MCP、开端口或提供网盘链接。支持 4 MiB 分块、同会话断点续传、SHA-256 校验、取消与防覆盖。升级后重新连接并刷新工具列表。详见[双向传输示例和安全边界](docs/file-transfer.md)。
 
-## 下载稳定版 v0.2.4
+## 下载稳定版 v0.2.5
 
-[Windows x64 托盘版](https://github.com/MrCKR/pc-mcp/releases/download/v0.2.4/PC-MCP-0.2.4-x64.exe) · [Linux x86_64 无界面版](https://github.com/MrCKR/pc-mcp/releases/download/v0.2.4/pc-mcp-0.2.4-linux-x86_64) · [SHA-256 校验清单](https://github.com/MrCKR/pc-mcp/releases/download/v0.2.4/SHA256SUMS.txt) · [发布说明](https://github.com/MrCKR/pc-mcp/releases/tag/v0.2.4)
+[Windows x64 托盘版](https://github.com/MrCKR/pc-mcp/releases/download/v0.2.5/PC-MCP-0.2.5-x64.exe) · [Linux x86_64 无界面版](https://github.com/MrCKR/pc-mcp/releases/download/v0.2.5/pc-mcp-0.2.5-linux-x86_64) · [SHA-256 校验清单](https://github.com/MrCKR/pc-mcp/releases/download/v0.2.5/SHA256SUMS.txt) · [发布说明](https://github.com/MrCKR/pc-mcp/releases/tag/v0.2.5)
 
 从 0.1.x 升级前，请备份配置并退出旧程序。0.2.0 不再使用 Electron、Node.js 启动器或旧版 Linux 安装脚本；使用 stdio 或系统服务时，请把命令改为新程序的实际路径，并刷新 MCP 工具列表。
 
@@ -116,10 +120,10 @@ Windows 需要 Rust stable MSVC x64、Visual Studio 2022 Build Tools 的 C++ 工
 
 ```powershell
 pwsh -NoProfile -File scripts/build-native.ps1
-python -I -B test/native-smoke.py dist/PC-MCP-0.2.4-x64.exe
-python -I -B test/remote-control.py dist/PC-MCP-0.2.4-x64.exe
-python -I -B test/public-ready.py dist/PC-MCP-0.2.4-x64.exe
-python -I -B test/transfer-smoke.py dist/PC-MCP-0.2.4-x64.exe --large
+python -I -B test/native-smoke.py dist/PC-MCP-0.2.5-x64.exe
+python -I -B test/remote-control.py dist/PC-MCP-0.2.5-x64.exe
+python -I -B test/public-ready.py dist/PC-MCP-0.2.5-x64.exe
+python -I -B test/transfer-smoke.py dist/PC-MCP-0.2.5-x64.exe --large
 ```
 
 脚本只获取校验固定摘要的构建资源、编译、测试及复制单文件，不装驱动、不删除旧产物、不推送或发布。分开构建时先执行 `scripts/prepare-native.ps1`，再用 `cargo build --locked --release --target x86_64-pc-windows-msvc`。静态 CRT 由 `.cargo/config.toml` 指定。正式发版时同步 `Cargo.toml`、锁文件与 `native/pcmcp.rc` 版本。`test/render-tray.cpp` 使用设定的样例状态在 WIC 内存位图执行真实绘制，不读取用户桌面。

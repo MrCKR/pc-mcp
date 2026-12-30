@@ -181,6 +181,8 @@ pub async fn run(args: Vec<String>) -> Result<()> {
         update::startup_ready(&app.dir)?;
     }
     #[cfg(windows)]
+    platform::start_display_monitor(app.clone());
+    #[cfg(windows)]
     let result = if gui {
         platform::tray(&app)
     } else {

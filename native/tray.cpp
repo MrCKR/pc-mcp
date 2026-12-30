@@ -305,7 +305,7 @@ enum Id {
     None, Master, Settings, Pin, Hide, EditName, EditKey, Reveal, Rotate, CopyKey, LanTab, PublicTab,
     Lan, Public, Adapter, AllAdapters, Method, Reconnect, Admin, Guide, Address,
     Direct, Plain, Json, Back, AutoStart, Check, Download, Folder, Install, Release, LocalHttp,
-    LocalStdio, RemoveDisplay, Driver,
+    LocalStdio, CloseDisplay, RemoveDisplay, Driver,
     Details, Notice, Quit, OpenPanel, CopyLan, CopyPublic
 };
 struct Box {
@@ -749,7 +749,7 @@ void Panel::settingsView() {
     bool valid = number(display,"session",-1) > 0;
     bool local = valid && !yes(display,"remote") && number(display,"console",-1) == number(display,"session");
     const bool allow=valid && !busy() && !displayPoll.active();
-    const bool install=yes(display,"canInstallDevice"),remove=yes(display,"canRemoveDevice");
+    const bool install=yes(display,"canInstallDevice"),closeBtn=yes(display,"canCloseMonitor"),remove=yes(display,"canRemoveDevice");
     W session = !valid ? L"未获取到桌面状态" : local ? L"本地控制台" : yes(display,"remote") ? L"远程桌面 RDP" : L"非控制台会话";
     if (valid) {
         session += !yes(display,"active") ? W(L" · 非活动") : !yes(display,"unlocked") ? W(L" · 已锁定或未知") :
@@ -757,22 +757,25 @@ void Panel::settingsView() {
         session += yes(display,"driverStarted") ? L" · 驱动运行中" : staged ? L" · 驱动包已就绪" : L" · 未安装驱动";
     }
     label(session, {26,282,339,20}, muted, 11);
-    if (install) button(Driver,remove?Box{237,304,60,27}:Box{249,304,116,27},remove?L"修复":L"安装虚拟显示器",allow,true);
+    if (closeBtn) button(CloseDisplay,remove?Box{217,304,82,27}:Box{283,304,82,27},L"关闭虚拟屏",allow,false,L"立即关闭当前虚拟显示器，保留驱动待命");
+    else if (install) button(Driver,remove?Box{237,304,60,27}:Box{249,304,116,27},remove?L"修复":L"安装虚拟显示器",allow,true);
     if (remove) button(RemoveDisplay,{305,304,60,27},L"卸载",allow,false,L"只卸载 PC-MCP 的虚拟显示设备，不移除驱动包");
-    W detail = on ? (yes(display,"verified") ? L"独立虚拟屏 · 画面已验证" : L"独立虚拟屏已接入") :
-        state=="device-ready" ? L"虚拟显示器已安装" : state=="device-started" ? L"驱动已启动 · 等待监视器" :
+    W detail = on ? (yes(display,"verified") ? L"独立虚拟屏 · 运行中" : L"独立虚拟屏已开启") :
+        state=="device-ready" ? L"虚拟屏已开启" : state=="standby" ? L"已安装 · 未开启" :
         state=="restart-required" ? L"等待 Windows 重启" : state=="failed" ? L"虚拟设备未就绪" :
         state=="unsupported" ? L"系统版本不支持" : state=="legacy" ? L"旧版设备 · 仅支持卸载" :
         state=="conflict" ? L"其他设备正在占用" : state=="missing" ? L"未安装虚拟显示器" : L"正在检测设备";
     if(on && number(display,"width")>0 && number(display,"height")>0)
-        detail=std::to_wstring(number(display,"width"))+L" × "+std::to_wstring(number(display,"height"))+(yes(display,"verified")?L" · 已验证":L" · 已连接");
-    if (valid) label(detail,{26,305,209,25},on||state=="device-ready"?mint:ink,12);
+        detail=std::to_wstring(number(display,"width"))+L" × "+std::to_wstring(number(display,"height"))+(yes(display,"verified")?L" · 已开启":L" · 运行中");
+    const float detailWidth = closeBtn && remove ? 186.f : 209.f;
+    if (valid) label(detail,{26,305,detailWidth,25},on||state=="device-ready"||state=="standby"?mint:ink,12);
     W note = displayError.empty() ? text(display,"error") : displayError;
     if(note.empty()) note=text(field(display,"driver_error"),"message");
     if(note.empty() && display.contains("resume_error")) note=text(display,"note");
     bool warning = !note.empty();
     if (note.empty()) note=text(display,"note");
-    if (pending == Driver) note = L"正在安装虚拟显示器，请留意 Windows 授权提示…";
+    if (pending == Driver) note = L"正在安装虚拟显示驱动，请留意 Windows 授权提示…";
+    else if (pending==CloseDisplay) note=L"正在关闭当前虚拟显示器…";
     else if (pending==RemoveDisplay) note=L"正在卸载本程序的虚拟显示设备…";
     else if (displayPoll.active() && !valid) note = L"正在检测桌面环境…";
     region(Details, {26,336,339,28}, note, true);
@@ -912,12 +915,13 @@ void Panel::complete() {
         pending = None;
         auto value = action.result.get();
         auto err = text(value,"error");
-        if (id == Driver || id == RemoveDisplay) {
+        if (id == Driver || id == CloseDisplay || id == RemoveDisplay) {
             if (value.contains("state")) display = value;
             displayError = err;
             nextDisplay = GetTickCount64() + (err.empty() ? 1500 : 8000);
             if (!err.empty()) notify(err,true);
-            else if (id == Driver && yes(value,"driverStarted") && yes(value,"monitorPresent")) notify(L"虚拟显示器已安装，Windows 已识别监视器");
+            else if (id == Driver && yes(value,"driverStarted") && !yes(value,"monitorPresent")) notify(L"虚拟显示器已安装，当前默认关闭");
+            else if (id == CloseDisplay && !yes(value,"monitorPresent")) notify(L"虚拟显示器已关闭，驱动保留待命");
             else if (id == RemoveDisplay && !yes(value,"devicePresent")) notify(L"虚拟显示设备已卸载，保留驱动包");
         } else if (id == Check || id == Download || id == Install) {
             if (!err.empty()) {
@@ -1152,13 +1156,15 @@ void Panel::command(Id id) {
             submit(id,{{"action","install_update"},{"version",str(update,"version")}});
         }
         break;
-    case RemoveDisplay: case Driver: {
+    case CloseDisplay: case RemoveDisplay: case Driver: {
         if (!settingsPage || busy() || displayPoll.active() || !visible() || GetForegroundWindow() != hwnd) break;
-        if (id==RemoveDisplay) {
+        if (id==CloseDisplay) {
+            if(yes(display,"canCloseMonitor")) submit(id,{{"action","display_close"}});
+        } else if (id==RemoveDisplay) {
             if(yes(display,"canRemoveDevice") && confirm(L"卸载虚拟显示器",L"仅移除 PC-MCP 创建的虚拟设备，保留驱动包。若这是唯一输出，桌面可能失去画面。确认卸载？")) submit(id,{{"action","display_remove"}});
         } else if (yes(display,"canInstallDevice") && confirm(L"安装虚拟显示器",
-            L"使用 Amyuni Technologies 的 USBMMIDD v2 添加一台虚拟显示器，默认 1920 × 1080。托盘运行且检测到本地无屏时，可自动恢复本程序的显示器。\n\n"
-            L"免费版许可说明：可能弹出不受厂商控制的第三方广告页面。安装可能短暂影响显示，不自动重启，不修改登录方式。\n\n是否继续？")) {
+            L"使用 Amyuni Technologies 的 USBMMIDD v2 安装虚拟显示驱动与设备，默认 1920 × 1080。安装后默认不开启，仅在无其他显示器且 AI 需要操作桌面时自动开启，空闲 10 分钟或接入其他显示器后自动关闭。\n\n"
+            L"免费版许可说明：可能弹出不受厂商控制的第三方广告页面。安装不自动重启，不修改登录方式。\n\n是否继续？")) {
             submit(id,{{"action","display_install"}});
         }
         break;
@@ -1381,7 +1387,7 @@ LRESULT Panel::message(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ACTIVATE:
         if (LOWORD(wp) == WA_INACTIVE) {
             conceal();
-            if (visible() && inTray && !pinned && !modal && !positioning && pending != Install && pending != Driver && pending != RemoveDisplay) {
+            if (visible() && inTray && !pinned && !modal && !positioning && pending != Install && pending != Driver && pending != CloseDisplay && pending != RemoveDisplay) {
                 blurred = GetTickCount64();
                 hide();
             }

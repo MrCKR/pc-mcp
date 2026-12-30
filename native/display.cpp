@@ -411,9 +411,10 @@ std::wstring amyuniPath(DEVINST expected) {
 }
 
 bool noOtherMonitors(PCWSTR owned);
+bool hasOtherPresentMonitor(PCWSTR owned);
 bool canRestoreHere() {
     const Session s;
-    return !IsUserAnAdmin() && localConsole(s) && outputCount(s)==0 && noOtherMonitors(nullptr);
+    return localConsole(s) && outputCount(s)==0 && noOtherMonitors(nullptr);
 }
 
 int ensureAmyuni(const std::wstring& inf,bool restore) {
@@ -443,6 +444,31 @@ int ensureAmyuni(const std::wstring& inf,bool restore) {
     },[]{Sleep(250);});
 }
 
+int closeAmyuni(const std::wstring& inf) {
+    if (inf.empty() || inf!=stagedDriver())return IdentityMismatch;
+    if (persistent_display::otherAdapter(inf))return AdapterBusy;
+    return amyuni::removeMonitor([&]{return persistentStatus(inf);},[&](DEVINST adapter)->int {
+        const auto path=amyuniPath(adapter);
+        if(path.empty())return InterfaceUnavailable;
+        wchar_t system[MAX_PATH]{};
+        const auto len=GetSystemDirectoryW(system,MAX_PATH);
+        if(!len || len>=MAX_PATH)return PackagePathError;
+        const auto binary=std::wstring(system)+L"\\drivers\\UMDF\\usbmmIdd.dll";
+        Handle dll(CreateFileW(binary.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+        if(dll.value==INVALID_HANDLE_VALUE || !matchesFile(dll.value,package[2]))return BadPayload;
+        Handle dev(CreateFileW(path.c_str(),GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,
+                              nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr));
+        if(dev.value==INVALID_HANDLE_VALUE) return GetLastError()==ERROR_ACCESS_DENIED?Permission:InterfaceUnavailable;
+        if(persistent_display::otherAdapter(inf) || amyuniPath(adapter)!=path)return AdapterBusy;
+        const auto now=persistentStatus(inf);
+        if(now.adapter!=adapter || !now.owned || now.legacy)return IdentityMismatch;
+        if(now.error && now.error!=MonitorFault)return now.error;
+        if(!now.monitor)return Ok;
+        DWORD returned=0;BYTE command[4]={0x00,0,0,0};
+        return DeviceIoControl(dev.value,2307084,command,sizeof(command),nullptr,0,&returned,nullptr)?Ok:AddMonitorFailed;
+    },[]{Sleep(250);});
+}
+
 int resumeMonitor() {
     if (!displaySupported())return UnsupportedDisplay;
     if (!canRestoreHere())return StageLocked;
@@ -454,6 +480,18 @@ int resumeMonitor() {
     return ensureAmyuni(inf,true);
 }
 
+int closeMonitor() {
+    if (!displaySupported())return UnsupportedDisplay;
+    Handle guard(CreateMutexW(nullptr,FALSE,persistent_display::lockName));
+    if (!guard.value || GetLastError()==ERROR_ALREADY_EXISTS)return AdapterBusy;
+    const auto inf=stagedDriver();
+    const auto state=persistentStatus(inf);
+    if (!state.present || !state.owned || state.legacy || !state.bound || !state.started)
+        return state.error ? state.error : IdentityMismatch;
+    if (!state.monitor && !state.error) return Ok;
+    return closeAmyuni(inf);
+}
+
 // Elevate only the installer, never the network server. There is no client-
 // supplied driver path, device id, command line or process to execute.
 int launchInstaller(bool remove) {
@@ -462,7 +500,7 @@ int launchInstaller(bool remove) {
     const auto inf=installedPackage();
     const auto state=persistentStatus(inf);
     if (!remove && state.legacy)return LegacyDisplay;
-    if (!remove && state.owned && state.bound && !amyuni::eligible(state))return state.error?state.error:state.healthy?Ok:MonitorFault;
+    if (!remove && state.owned && state.bound && state.started && !state.error) return Ok;
     if (remove && !state.owned) return state.error ? state.error : state.present ? IdentityMismatch : Ok;
     if (!remove && ((!state.owned && (state.present || state.error)) || persistent_display::otherAdapter(inf))) return AdapterBusy;
     wchar_t exe[32768]{},system[MAX_PATH]{};
@@ -513,7 +551,7 @@ int changeDisplay(bool remove,PCWSTR packageDir) {
     if (!setupSession()) return StageLocked;
     const int installed=installPersistent(inf);
     if (installed!=Ok)return installed;
-    return ensureAmyuni(inf,false);
+    return amyuni::waitStarted([&]{return persistentStatus(inf);},[]{Sleep(250);});
 }
 
 std::wstring adapterInstance(const DISPLAYCONFIG_PATH_INFO& path) {
@@ -619,6 +657,20 @@ bool noOtherMonitors(PCWSTR owned) {
     }
     SetupDiDestroyDeviceInfoList(set);
     return clear;
+}
+
+bool hasOtherPresentMonitor(PCWSTR owned) {
+    HDEVINFO set=SetupDiGetClassDevsW(&GUID_DEVCLASS_MONITOR,nullptr,nullptr,DIGCF_PRESENT);
+    if (set==INVALID_HANDLE_VALUE) return false;
+    SP_DEVINFO_DATA item{};item.cbSize=sizeof(item);
+    bool other=false;
+    for (DWORD i=0;;++i) {
+        if (!SetupDiEnumDeviceInfo(set,i,&item)) break;
+        const auto kind=monitorOwner(item.DevInst,owned);
+        if (kind==MonitorOwner::Other) { other=true; break; }
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    return other;
 }
 
 // Bind a visible GDI source to its devnode even when CCD is inaccessible in RDP.
@@ -816,6 +868,7 @@ extern "C" int pcmcp_display(int argc, const wchar_t* const* argv, PCWSTR packag
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (argc == 2 && !wcscmp(argv[1], L"--verify-driver")) return prepareDriver(false, packageDir);
     if (argc == 2 && !wcscmp(argv[1], L"--resume-monitor")) return resumeMonitor();
+    if (argc == 2 && !wcscmp(argv[1], L"--close-monitor")) return closeMonitor();
     if (argc == 2 && !wcscmp(argv[1], L"--install-driver")) return launchInstaller(false);
     if (argc == 2 && !wcscmp(argv[1], L"--remove-device")) return launchInstaller(true);
     if (argc == 2 && !wcscmp(argv[1], L"--install-elevated")) return changeDisplay(false,packageDir);
@@ -852,6 +905,8 @@ extern "C" int pcmcp_display(int argc, const wchar_t* const* argv, PCWSTR packag
         report+=device.legacy?",\"legacyDevice\":true":",\"legacyDevice\":false";
         report+=device.healthy?",\"monitorHealthy\":true":",\"monitorHealthy\":false";
         report+=(supported && !busy && amyuni::eligible(device))?",\"canResumeMonitor\":true":",\"canResumeMonitor\":false";
+        report+=(supported && !busy && amyuni::removable(device))?",\"canCloseMonitor\":true":",\"canCloseMonitor\":false";
+        report+=hasOtherPresentMonitor(ownInstance)?",\"otherMonitorPresent\":true":",\"otherMonitorPresent\":false";
         const bool unknown=(!device.owned && (device.present || device.error)) || device.error==IdentityMismatch;
         report+=unknown?",\"driverProvider\":\"unknown\"}":device.legacy?",\"driverProvider\":\"mtt-legacy\"}":",\"driverProvider\":\"amyuni\"}";
         return pipeLine(report.c_str()) ? Ok : ParentClosed;
