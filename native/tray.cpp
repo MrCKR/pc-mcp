@@ -33,8 +33,12 @@ extern "C" char* pcmcp_action(const char* utf8_json);
 extern "C" void pcmcp_free(char*);
 #ifdef PCMCP_RENDER_FIXTURE
 static unsigned char pcmcp_update_progress() { return 46; }
+static int pcmcp_tray_ready() { return 1; }
+static int pcmcp_restart_pending() { return 0; }
 #else
 extern "C" unsigned char pcmcp_update_progress();
+extern "C" int pcmcp_tray_ready();
+extern "C" int pcmcp_restart_pending();
 #endif
 
 namespace {
@@ -1143,7 +1147,7 @@ void Panel::command(Id id) {
         break;
     case Install:
         if (yes(update,"downloaded") && yes(update,"available") && yes(update,"canInstall") && confirm(L"PC-MCP 软件更新",
-            L"安装已下载的 v" + text(update,"version") + L" 并重启？\n\n将再次核验文件并备份当前版本。现有连接会中断，后台任务可能受影响。")) {
+            L"安装已下载的 v" + text(update,"version") + L" 并重启？\n\n将再次核验文件。新版启动成功后会清理本次临时备份和下载缓存。连接会中断，临时公网地址可能改变。")) {
             updateMessage = L"正在准备更新…";
             submit(id,{{"action","install_update"},{"version",str(update,"version")}});
         }
@@ -1306,6 +1310,10 @@ LRESULT Panel::message(UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_TIMER:
+        if (wp == pollTimer && !modal && !busy() && pcmcp_restart_pending()) {
+            DestroyWindow(hwnd);
+            return 0;
+        }
         if (wp == workTimer) complete();
         else if (wp == pollTimer && !modal) {
             if (!inTray) tray(true);
@@ -1439,7 +1447,11 @@ int Panel::run() {
         return 1;
     }
     tray(true);
-    SetTimer(hwnd,pollTimer,1000,nullptr);
+    if (!SetTimer(hwnd,pollTimer,1000,nullptr) || !pcmcp_tray_ready()) {
+        DestroyWindow(hwnd);
+        UnregisterClassW(windowClass,module);
+        return 1;
+    }
     if (!hidden) show(); else refresh(true);
     MSG msg{};
     int result;

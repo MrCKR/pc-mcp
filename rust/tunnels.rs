@@ -106,6 +106,7 @@ impl Drop for Worker {
 
 struct Core {
     dir: PathBuf,
+    generation: std::sync::atomic::AtomicU64,
     state: Mutex<Value>,
     downloads: Gate<()>,
     endpoint: watch::Sender<String>,
@@ -131,6 +132,7 @@ impl Tunnels {
         });
         Self {
             core: Arc::new(Core {
+                generation: std::sync::atomic::AtomicU64::new(0),
                 dir: std::path::absolute(data_dir).unwrap_or_else(|_| data_dir.into()),
                 state: Mutex::new(state),
                 downloads: Gate::new(()),
@@ -187,6 +189,13 @@ impl Tunnels {
         } else {
             String::new()
         }
+    }
+
+    #[cfg(any(all(windows, target_arch = "x86_64"), test))]
+    pub fn generation(&self) -> u64 {
+        self.core
+            .generation
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub async fn sync(&self, settings: &Value, force: bool) -> Result<()> {
@@ -401,6 +410,8 @@ fn system_cf() -> Option<PathBuf> {
 impl Core {
     fn update(&self, mode: &str, status: &str, url: &str, error: &str) {
         let mut s = self.state.lock().unwrap();
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         s["mode"] = json!(mode);
         s["status"] = json!(status);
         s["readiness"] = Value::Null;

@@ -161,6 +161,10 @@ pub async fn run(args: Vec<String>) -> Result<()> {
     let supervisor = tokio::spawn(server::supervise(app.clone()));
     tokio::time::timeout(Duration::from_secs(10), ack.wait_for(|v| *v >= 1)).await??;
     let net = app.network.read().unwrap().clone();
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if update::awaiting_startup() {
+        ensure!(net["listening"] == true, "Updated service could not start");
+    }
     if net["listening"] == true {
         app.tunnels.sync(&cfg, false).await?
     } else if !gui {
@@ -172,10 +176,20 @@ pub async fn run(args: Vec<String>) -> Result<()> {
             cfg["port"]
         );
     }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if !gui {
+        update::startup_ready(&app.dir)?;
+    }
     #[cfg(windows)]
     let result = if gui {
         platform::tray(&app)
     } else {
+        #[cfg(target_arch = "x86_64")]
+        tokio::select! {
+            stop=tokio::signal::ctrl_c()=>stop.map_err(Into::into),
+            _=app.restart.cancelled()=>Ok(()),
+        }
+        #[cfg(not(target_arch = "x86_64"))]
         tokio::signal::ctrl_c().await.map_err(Into::into)
     };
     #[cfg(unix)]

@@ -364,6 +364,15 @@ pub struct Jobs {
 }
 
 impl Jobs {
+    pub fn has_running(&self) -> bool {
+        self.registry
+            .lock()
+            .unwrap()
+            .jobs
+            .iter()
+            .any(|j| j.state.lock().unwrap().running.is_some())
+    }
+
     pub fn new() -> Self {
         Self::default()
     }

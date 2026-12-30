@@ -24,7 +24,8 @@ struct Listener {
     binding: V,
     closing: CancellationToken,
 }
-type Streams = HashMap<String, (String, V, mpsc::Sender<V>, CancellationToken)>;
+type StreamItem = (V, remote::Command);
+type Streams = HashMap<String, (String, V, mpsc::Sender<StreamItem>, CancellationToken)>;
 #[derive(Default)]
 pub struct Clients {
     admin: Mutex<HashMap<String, Instant>>,
@@ -524,7 +525,7 @@ async fn request(
 fn stream(
     listener: Listener,
     first: String,
-    channel: Option<(String, mpsc::Receiver<V>)>,
+    channel: Option<(String, mpsc::Receiver<StreamItem>)>,
 ) -> Response {
     let epoch = listener.app.auth_epoch.load(Ordering::SeqCst);
     let output = async_stream::stream! {
@@ -535,7 +536,11 @@ fn stream(
        tokio::select!{
          _=listener.closing.cancelled()=>break,
          _=heartbeat.tick()=>yield Ok(Bytes::from_static(b": keepalive\n\n")),
-         msg=async {match stream.as_mut(){Some((_,rx))=>rx.recv().await,None=>std::future::pending().await}}=>match msg{Some(v)=>yield Ok(Bytes::from(format!("event: message\ndata: {v}\n\n"))),None=>break}
+          msg=async {match stream.as_mut(){Some((_,rx))=>rx.recv().await,None=>std::future::pending().await}}=>match msg{
+             Some((v,command))=>{
+                yield Ok(Bytes::from(format!("event: message\ndata: {v}\n\n")));
+                command.sent();
+             },None=>break}
        }
       }
     };
@@ -737,16 +742,19 @@ async fn rpc(
         }
         let app = app.clone();
         let closing = l.closing.clone();
-        let scope = transfer::SCOPE.with(Clone::clone).for_session(gone);
+        let scope = transfer::SCOPE.with(Clone::clone).for_session(gone.clone());
+        trace["connection"] = json!(conn);
+        trace["ip"] = json!(ip);
         tokio::spawn(async move {
-            let result = tokio::select! {_=closing.cancelled()=>return,_=tx.closed()=>return,r=transfer::SCOPE.scope(scope,protocol::batch(&app,&data,&mut trace))=>r};
+            let mut command = remote::Command::new(&app, gone, epoch, &id);
+            let result = tokio::select! {_=closing.cancelled()=>return,_=tx.closed()=>return,r=transfer::SCOPE.scope(scope,protocol::batch(&app,&data,&mut trace,Some(&mut command)))=>r};
             if let Some(row) = app.clients.streams.lock().unwrap().get_mut(&id) {
                 row.1 = trace
             }
             if let Some(result) = result
                 && epoch == app.auth_epoch.load(Ordering::SeqCst)
             {
-                let _ = tx.send(result).await;
+                let _ = tx.send((result, command)).await;
             }
         });
         return StatusCode::ACCEPTED.into_response();
@@ -771,8 +779,12 @@ async fn rpc(
     let scope = transfer::SCOPE
         .with(Clone::clone)
         .for_session(closed.clone());
+    let mut command = remote::Command::new(app, closed.clone(), epoch, wire);
     let result = transfer::SCOPE
-        .scope(scope, protocol::batch(app, &data, &mut trace))
+        .scope(
+            scope,
+            protocol::batch(app, &data, &mut trace, Some(&mut command)),
+        )
         .await;
     let next = if init {
         Uuid::new_v4().to_string()
@@ -795,9 +807,23 @@ async fn rpc(
         }
     }
     let res = match result {
+        Some(r) if command.pending() => {
+            // Dispatch only after Hyper has consumed the response frame. A
+            // dropped unpolled body never starts a disruptive operation.
+            let output = async_stream::stream! {
+                yield Ok::<Bytes,std::convert::Infallible>(Bytes::from(r.to_string()));
+                command.sent();
+            };
+            add(
+                Body::from_stream(output).into_response(),
+                "content-type",
+                "application/json",
+            )
+        }
         Some(r) => response(200, r),
         None => StatusCode::ACCEPTED.into_response(),
     };
+    let res = add(res, "cache-control", "no-store");
     if init {
         add(res, "mcp-session-id", &next)
     } else {

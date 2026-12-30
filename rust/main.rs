@@ -25,6 +25,7 @@ mod jobs;
 mod oauth;
 mod platform;
 mod protocol;
+mod remote;
 mod server;
 mod transfer;
 mod tunnels;
@@ -65,6 +66,8 @@ fn tls_init() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 fn main() {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    update::capture_startup();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(code) = update::helper(&args) {
         std::process::exit(code)

@@ -1,8 +1,32 @@
-# PC-MCP 0.2.2 原生版
+# PC-MCP 0.2.3 原生版
 
 PC-MCP 使用 Rust 提供 MCP、Web 管理和后台作业，Windows 托盘由 Win32 + Direct2D / DirectWrite 绘制。Windows x64 分发一个 EXE，Linux x86_64 分发一个 ELF。普通运行无需安装 Electron、Node.js、WebView2、.NET、VC++ 运行库或浏览器引擎。只有打开高级 Web 控制台时才使用用户已有的浏览器。
 
 > **权限边界**：连接密码和 OAuth 授权代表程序所用账户的机器操作权限，包括文件、命令和桌面。请用普通账户运行，仅授权可信客户端。默认只绑定本机回环地址，局域网与公网为独立开关。局域网 HTTP 是明文；建议优先复制带 Bearer 请求头的 JSON，避免把含密码的直连网址放入日志、截图或聊天。
+
+## 远程关闭和更新
+
+远程操作只增加两个工具。`mcp_close` 每次只关闭一个开关，`mcp_update` 只使用官方稳定版。**远程更改需要已认证的 HTTP/SSE 会话和单条请求**，不接受通知、批量写入、无会话写入或独立 stdio 写入。只在用户明确授权时调用；不会关闭或重启操作系统。已持有 Shell 权限的客户端仍拥有运行账户的权限，这些工具不是额外的安全隔离层。
+
+| `mcp_close` 参数 | 结果 |
+|---|---|
+| `{"target":"master"}` | 只关闭总开关，暂停服务但保留局域网网卡与公网模式。在本机托盘或管理页恢复总开关后，按原配置重新启动两个入口。 |
+| `{"target":"lan"}` | 仅取消独立局域网绑定，不改变总开关、公网或自定义 `--bind`。 |
+| `{"target":"public"}` | 仅关闭公网隧道或反代专用入口，保留首选穿透模式、总开关和局域网设置；不操作外部反代程序。 |
+
+不支持 `all` 或远程打开。已关闭的开关返回 `already_closed`。`accepted` 代表请求已接受：服务端交出响应后延迟约 1 秒应用并保存，**不代表客户端已收到或操作已完成**。期间配置改变或权限失效可使请求取消。关闭当前连接所在的入口会断线，别盲目重试。在有活动作业、未完成传输或其他工具运行时请先完成任务再关停或安装。
+
+| `mcp_update` 参数 | 结果 |
+|---|---|
+| `{"action":"check"}` | 检查 GitHub 最新正式版，返回当前版本、发布页与可用的官方包链接。 |
+| `{"action":"status"}` | 查询当前进程内的远程更新任务状态、进度和错误，不联网，不返回确认编号。 |
+| `{"action":"download"}` | Windows x64 后台下载并校验，不安装。 |
+| `{"action":"install"}` | Windows x64 使用已校验的缓存，复核当前正式版并重启 PC-MCP。 |
+| `{"action":"auto"}` | Windows x64 检查、按需下载、校验、安装并重启；下述临时地址条件除外。 |
+
+在临时公网入口执行安装或自动更新时，`confirmation_required` 表示**本次不会安装**。自动更新可先下载。客户端需向用户说明旧地址可能失效，得到本次单独同意且下载完成后，再在原会话提交 `{"action":"install","confirmation_id":"本次返回的编号"}`。编号 5 分钟有效，一次使用，绑定会话、连接、版本和摘要，不能公开。已失效请重新请求确认。服务端校验编号，但无法独立验证操作者是否真的询问了用户；客户端不得自动代答。启用 Quick 且无法排除转发时会保守地要求确认，独立局域网入口除外。Linux 只提供 `check` 和 `status`，请按发布说明手动安装。
+
+重启会中断连接，完成与否请在重新连接后核实版本。临时域名可能改变。工具不接受自定义下载链接、文件路径或版本。旧版本需要先通过托盘或手动升级到 0.2.3，再重新连接客户端并刷新工具列表。
 
 ## 公网地址就绪检测
 
@@ -16,16 +40,16 @@ PC-MCP 使用 Rust 提供 MCP、Web 管理和后台作业，Windows 托盘由 Wi
 
 只需要在**远端**运行新版 PC-MCP。AI 使用 `fs_transfer` 申请单文件任务，再用本机已有 HTTP 能力上传或下载。文件字节不进入模型对话，不需要本机安装 PC-MCP、开端口或提供网盘链接。支持 4 MiB 分块、同会话断点续传、SHA-256 校验、取消与防覆盖。升级后重新连接并刷新工具列表。详见[双向传输示例和安全边界](docs/file-transfer.md)。
 
-## 下载稳定版 v0.2.2
+## 下载稳定版 v0.2.3
 
-[Windows x64 托盘版](https://github.com/MrCKR/pc-mcp/releases/download/v0.2.2/PC-MCP-0.2.2-x64.exe) · [Linux x86_64 无界面版](https://github.com/MrCKR/pc-mcp/releases/download/v0.2.2/pc-mcp-0.2.2-linux-x86_64) · [SHA-256 校验清单](https://github.com/MrCKR/pc-mcp/releases/download/v0.2.2/SHA256SUMS.txt) · [发布说明](https://github.com/MrCKR/pc-mcp/releases/tag/v0.2.2)
+[Windows x64 托盘版](https://github.com/MrCKR/pc-mcp/releases/download/v0.2.3/PC-MCP-0.2.3-x64.exe) · [Linux x86_64 无界面版](https://github.com/MrCKR/pc-mcp/releases/download/v0.2.3/pc-mcp-0.2.3-linux-x86_64) · [SHA-256 校验清单](https://github.com/MrCKR/pc-mcp/releases/download/v0.2.3/SHA256SUMS.txt) · [发布说明](https://github.com/MrCKR/pc-mcp/releases/tag/v0.2.3)
 
 从 0.1.x 升级前，请备份配置并退出旧程序。0.2.0 不再使用 Electron、Node.js 启动器或旧版 Linux 安装脚本；使用 stdio 或系统服务时，请把命令改为新程序的实际路径，并刷新 MCP 工具列表。
 
 ## 使用与迁移
 
-- Windows：退出旧程序后双击 `PC-MCP-0.2.2-x64.exe`。点击托盘图标打开面板，主开关控制所有入口，两个标签分别管理局域网和公网。点击齿轮可复制本机配置、检查更新、查看显示设备状态、切换登录启动；「高级设置与调用记录」在默认浏览器打开本机管理页。窗口关闭按钮只收起面板，选「退出」停止服务。
-- Linux：执行 `chmod +x pc-mcp-0.2.2-linux-x86_64` 后运行 `./pc-mcp-0.2.2-linux-x86_64 --serve`。需要常驻时可由现有进程管理器启动；程序不自动安装系统服务。另开一个终端执行 `--status` 查看本机连接密码（勿在录屏或公开日志中执行）。服务器管理页仅在本机开放；远程维护使用受信任的 SSH 端口转发到回环地址。
+- Windows：退出旧程序后双击下载的 EXE。点击托盘图标打开面板，主开关控制所有入口，两个标签分别管理局域网和公网。点击齿轮可复制本机配置、检查更新、查看显示设备状态、切换登录启动；「高级设置与调用记录」在默认浏览器打开本机管理页。窗口关闭按钮只收起面板，选「退出」停止服务。
+- Linux：赋予下载文件执行权限后用 `--serve` 启动。需要常驻时可由现有进程管理器启动；程序不自动安装系统服务。另开一个终端执行 `--status` 查看本机连接密码（勿在录屏或公开日志中执行）。服务器管理页仅在本机开放；远程维护使用受信任的 SSH 端口转发到回环地址。
 - 点击托盘面板或 Web 主页的「名称」，可一起编辑**名称、描述、提示词**。名称必填；描述和提示词可留空或清除。保存后客户端重新连接即可收到新内容，不需要重启服务。旧配置保留原名称和提示词。描述和提示词会发送给已连接的客户端，请勿填写密钥。提示词不是权限控制。
 - 默认管理页 `http://127.0.0.1:17880/__admin/`，默认 MCP 端点 `http://127.0.0.1:17880/mcp`。暂停后仍允许登录本机管理页恢复。新用户首次启动使用随机密码。双击已有原生实例时复用当前托盘；`--hidden` 隐藏启动，`--stdio` 直接使用标准输入输出，`--help` 查看命令。
 - 配置位置沿用 Windows `%APPDATA%\pc-mcp` 或 Linux `~/.pc-mcp`，可用 `PC_MCP_DATA_DIR` 隔离测试。保留 `settings.json` 和 `oauth.json`，首次试用前建议备份。旧版已开启的局域网、公网或外部服务配置可能在启动后恢复。不要让两个版本同时使用一个目录。旧版 stdio 桥接、登录启动和系统服务不会自动替换为新程序，切换后应重新复制配置、重新设定启动项。回退时退出新版，用原版程序及原配置备份恢复。
@@ -34,7 +58,7 @@ PC-MCP 使用 Rust 提供 MCP、Web 管理和后台作业，Windows 托盘由 Wi
 ## 功能范围
 
 - MCP Streamable HTTP、旧式 HTTP+SSE 和 stdio。协议版本 `2025-06-18`、`2025-03-26`、`2024-11-05`。支持固定密钥、可选查询参数、OAuth 动态注册及 S256 PKCE 授权。未登记的 OAuth 回调会被拒绝，刷新令牌一次性轮换。CLI stdio 和 HTTP 的作业表彼此独立；每个 stdio 请求（包括同一批次中的下一项）都会重新读取暂停状态。
-- Linux 11 个工具：`pc_info`、`fs_read`、`fs_write`、`fs_edit`、`fs_list`、`fs_ops`、`fs_search`、`fs_download`、`fs_transfer`、`shell_exec`、`job_manage`。Windows 加入 `screen_capture`、`window_app`、`gui_action`、`clipboard`，共 15 个。`fs_transfer` 的数据服务需要已初始化的 HTTP 或 SSE 会话，独立 stdio 不启动监听端口。工具定义见 `rust/tools.json`。可在高级设置中聚合用户已安装的外部 stdio MCP 服务。文件冲突保护使用 `expected_sha256`（不存在时为 `missing`），作业支持 `offset` / `stderr_offset` 分开重读。锁限同一服务进程，不阻止其他程序写盘。
+- Linux 13 个工具：`pc_info`、`fs_read`、`fs_write`、`fs_edit`、`fs_list`、`fs_ops`、`fs_search`、`fs_download`、`fs_transfer`、`shell_exec`、`job_manage`、`mcp_close`、`mcp_update`。Windows 加入 `screen_capture`、`window_app`、`gui_action`、`clipboard`，共 17 个。`fs_transfer` 的数据服务需要已初始化的 HTTP 或 SSE 会话，独立 stdio 不启动监听端口。工具定义见 `rust/tools.json`。可在高级设置中聚合用户已安装的外部 stdio MCP 服务。文件冲突保护使用 `expected_sha256`（不存在时为 `missing`），作业支持 `offset` / `stderr_offset` 分开重读。锁限同一服务进程，不阻止其他程序写盘。
 - Windows：RC.17 开始，截图、会话预检、窗口和控件操作、剪贴板按需复用同一 EXE 的桌面工作进程，空闲约 30 秒自动退出。应用启动、显卡驱动管理和真屏自检仍使用独立助手。截图支持区域、显示器、指定窗口；DXGI / WGC / GDI 按目标回退，窗口只用 PrintWindow / WGC。锁屏、非活动会话或窗口最小化不强制恢复。`shell_exec` 仍使用用户指定的系统命令解释器。详见[桌面引擎与调用示例](docs/desktop-engine.md)。
 - 局域网：仅允许独立私网 IPv4 网卡，接受来自其他 RFC 1918 网段的私网设备，需同一 Key，不开放管理台或 OAuth。网卡、IP 或掩码变化后不会自动切换到其他地址。公网：Cloudflare Quick/Named、ngrok、Tailscale Funnel、自定义反代。Cloudflare 和 ngrok 按需从官方来源获取并校验，可能需联网；备用 Pinggy 依赖 OpenSSH，Tailscale 需要已安装并登录。自定义反向代理只转发到专用回环入口（默认 17881），不要指向管理端口。
 - **虚拟显示器（可选，Windows 10 2004 / Build 19041 以上的 x64 系统）**：设置 → 安装虚拟显示器，阅读提示并完成 Windows 授权。使用 Amyuni Technologies 的 USBMMIDD v2，默认 1920 × 1080。**免费版许可说明可能弹出不受厂商控制的广告页面**。不会安装 RustDesk、添加远控服务、修改登录方式或打开防火墙端口。正常运行 PC-MCP 不会自动安装驱动。
@@ -78,7 +102,7 @@ RDP 的显示配置由远程桌面栈控制，普通控制台虚拟屏不能替�
 
 Windows 托盘「设置 → 检查更新」只检查 [GitHub 最新正式版](https://github.com/MrCKR/pc-mcp/releases/latest)。本地 RC 包不会被当作线上更新，也不会自动降级。发现更高版本且有可验证的 x64 包时，点击「下载新版」查看进度。校验大小、SHA-256、产品名和版本后，文件保存到配置目录的 `updates` 子目录；「打开目录」可查看。仅下载不会退出程序，也不会自动开始安装。
 
-点击「安装并重启」并确认后才会再次核对线上版本及本地文件、备份和替换程序。请先完成运行中的任务。失败时尝试回滚，旧版本备份在程序旁。发布摘要不是独立的数字签名；Windows 主程序本身未签名。缺少匹配包或校验信息时只提供发布页。Web 页只能通过浏览器在浏览器所在的设备下载，不代表服务端已下载或校验，不会远程安装。
+托盘点击「安装并重启」并确认后才会再次核对线上版本及本地文件、备份和替换程序。请先完成运行中的任务。新更新助手保留原程序路径和启动方式，等新版监听成功（托盘版还需窗口初始化）后再清理本次 `.bak.exe` 和下载缓存。新版提前退出时尝试回滚；未确认但进程仍在运行时不强杀，保留恢复文件。旧版更新助手没有新握手，初次升级只尝试清理有匹配缓存、生成时间、规范名称及已知正式包摘要等证据的单个紧邻版本备份；更早或无法确定归属的备份不自动删除。手动放入 RC 不会扫描删除历史备份。发布摘要不是独立的数字签名；Windows 主程序本身未签名。缺少匹配包或校验信息时只提供发布页。Web 页只能通过浏览器在浏览器所在的设备下载，不代表服务端已下载或校验，不会远程安装。
 
 ## 构建与验证
 
@@ -86,9 +110,10 @@ Windows 需要 Rust stable MSVC x64、Visual Studio 2022 Build Tools 的 C++ 工
 
 ```powershell
 pwsh -NoProfile -File scripts/build-native.ps1
-python -I -B test/native-smoke.py dist/PC-MCP-0.2.2-x64.exe
-python -I -B test/public-ready.py dist/PC-MCP-0.2.2-x64.exe
-python -I -B test/transfer-smoke.py dist/PC-MCP-0.2.2-x64.exe --large
+python -I -B test/native-smoke.py dist/PC-MCP-0.2.3-x64.exe
+python -I -B test/remote-control.py dist/PC-MCP-0.2.3-x64.exe
+python -I -B test/public-ready.py dist/PC-MCP-0.2.3-x64.exe
+python -I -B test/transfer-smoke.py dist/PC-MCP-0.2.3-x64.exe --large
 ```
 
 脚本只获取校验固定摘要的构建资源、编译、测试及复制单文件，不装驱动、不删除旧产物、不推送或发布。分开构建时先执行 `scripts/prepare-native.ps1`，再用 `cargo build --locked --release --target x86_64-pc-windows-msvc`。静态 CRT 由 `.cargo/config.toml` 指定。正式发版时同步 `Cargo.toml`、锁文件与 `native/pcmcp.rc` 版本。`test/render-tray.cpp` 使用设定的样例状态在 WIC 内存位图执行真实绘制，不读取用户桌面。
@@ -112,6 +137,7 @@ cargo test --locked --target x86_64-unknown-linux-musl
 cargo build --locked --release --target x86_64-unknown-linux-musl
 python3 -I -B test/native-smoke.py target/x86_64-unknown-linux-musl/release/pc-mcp
 python3 -I -B test/public-ready.py target/x86_64-unknown-linux-musl/release/pc-mcp
+python3 -I -B test/remote-control.py target/x86_64-unknown-linux-musl/release/pc-mcp
 ```
 
 也可从 Windows 使用项目本地 Zig 和匹配的 Rust musl sysroot 交叉构建（`scripts/check-musl.ps1 -Action build -Release`），用 `scripts/smoke-wsl.py` 在指定 WSL 测试环境运行黑盒测试。测试使用临时配置、高位随机端口和回环连接，不进行真实的驱动安装、桌面输入、在线替换或公网隧道创建。

@@ -23,6 +23,16 @@ pub static TOOLS: LazyLock<Vec<V>> = LazyLock::new(|| {
             )
         });
     }
+    if !cfg!(all(windows, target_arch = "x86_64"))
+        && let Some(tool) = list.iter_mut().find(|t| t["name"] == "mcp_update")
+    {
+        tool["description"] = json!(
+            "Check PC-MCP stable versions and obtain the official download URL (check), or read local update state (status). Install manually on this platform."
+        );
+        let props = &mut tool["inputSchema"]["properties"];
+        props["action"]["enum"] = json!(["check", "status"]);
+        props.as_object_mut().unwrap().remove("confirmation_id");
+    }
     list
 });
 pub fn label(value: &V) -> String {
@@ -56,12 +66,31 @@ pub async fn tools(app: &App) -> Vec<V> {
     }
     t
 }
-async fn tool(app: &App, name: &str, args: &V, source: &V) -> Result<V> {
+async fn tool(
+    app: &App,
+    name: &str,
+    args: &V,
+    source: &V,
+    command: Option<&mut remote::Command>,
+) -> Result<V> {
     let settings = app.get();
     ensure!(
         settings["enabled"] == true,
         "PC-MCP service is currently paused."
     );
+    if matches!(name, "mcp_close" | "mcp_update") {
+        return Ok(text(
+            remote::control(app, name, args, source, command).await?,
+        ));
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    ensure!(!app.restart.is_cancelled(), "RESTART_PENDING");
+    // Never begin a new tool between the idle check and the actual restart.
+    let _activity = app
+        .remote
+        .activity
+        .try_read()
+        .context("CONTROL_BUSY: service change pending")?;
     match name {
         "fs_transfer" => Ok(text(
             app.transfers.control(args, s(&source["session"])).await?,
@@ -97,7 +126,12 @@ async fn tool(app: &App, name: &str, args: &V, source: &V) -> Result<V> {
         _ => app.hub.call(name, args).await,
     }
 }
-pub async fn dispatch(app: &App, message: &V, trace: &mut V) -> Option<V> {
+async fn dispatch(
+    app: &App,
+    message: &V,
+    trace: &mut V,
+    command: Option<&mut remote::Command>,
+) -> Option<V> {
     let id = &message["id"];
     let params = &message["params"];
     let method = s(&message["method"]);
@@ -159,6 +193,7 @@ pub async fn dispatch(app: &App, message: &V, trace: &mut V) -> Option<V> {
                 s(&cfg["customInstructions"]),
                 &base,
                 transfer_hint,
+                "Use mcp_close and mcp_update changes only on explicit user request. Never submit a confirmation_id without fresh user approval of that specific restart warning.",
             ]
             .into_iter()
             .filter(|text| !text.is_empty())
@@ -184,13 +219,20 @@ pub async fn dispatch(app: &App, message: &V, trace: &mut V) -> Option<V> {
                 .filter(|a| a.is_object())
                 .unwrap_or(&empty);
             let start = Instant::now();
-            let mut out = tool(app, name, args, trace).await.unwrap_or_else(
+            let management = matches!(name, "mcp_close" | "mcp_update");
+            if management && notify {
+                return None;
+            }
+            if management && !(id.is_string() || id.is_number()) {
+                return Some(rpc_err(id, -32600, "Expected a request ID"));
+            }
+            let mut out = tool(app, name, args, trace, command).await.unwrap_or_else(
                 |err| json!({"content":[{"type":"text","text":format!("{err:#}")}],"isError":true}),
             );
             if out["isError"].is_null() && out.is_object() {
                 out["isError"] = json!(false)
             }
-            let mut id = if name == "fs_transfer" {
+            let mut id = if management || name == "fs_transfer" {
                 String::new()
             } else {
                 label(&args["job_id"])
@@ -207,11 +249,23 @@ pub async fn dispatch(app: &App, message: &V, trace: &mut V) -> Option<V> {
                 )
             }
             let mut log = app.audit.lock().unwrap();
-            let summary = if name == "fs_transfer"
+            let summary = if management {
+                let field = if name == "mcp_close" {
+                    "target"
+                } else {
+                    "action"
+                };
+                match s(&args[field]) {
+                    a @ ("master" | "lan" | "public" | "check" | "download" | "install"
+                    | "auto" | "status") => a.to_owned(),
+                    _ => String::new(),
+                }
+            } else if name == "fs_transfer"
                 && !matches!(
                     s(&args["action"]),
                     "upload" | "download" | "status" | "list" | "cancel" | "resume"
-                ) {
+                )
+            {
                 String::new()
             } else {
                 label(&args["action"])
@@ -225,20 +279,25 @@ pub async fn dispatch(app: &App, message: &V, trace: &mut V) -> Option<V> {
     (!notify).then(|| json!({"jsonrpc":"2.0","id":id,"result":result}))
 }
 
-pub async fn batch(app: &App, v: &V, trace: &mut V) -> Option<V> {
+pub async fn batch(
+    app: &App,
+    v: &V,
+    trace: &mut V,
+    command: Option<&mut remote::Command>,
+) -> Option<V> {
     if let Some(items) = v.as_array() {
         if items.is_empty() {
             return Some(rpc_err(&V::Null, -32600, "Empty batch"));
         }
         let mut responses = vec![];
         for item in items {
-            if let Some(r) = dispatch(app, item, trace).await {
+            if let Some(r) = dispatch(app, item, trace, None).await {
                 responses.push(r)
             }
         }
         return (!responses.is_empty()).then_some(V::Array(responses));
     }
-    dispatch(app, v, trace).await
+    dispatch(app, v, trace, command).await
 }
 
 pub async fn stdio(app: &App) -> Result<()> {
@@ -251,7 +310,7 @@ pub async fn stdio(app: &App) -> Result<()> {
         }
         let response = match serde_json::from_str::<V>(&line) {
             Err(_) => Some(rpc_err(&V::Null, -32700, "Parse error")),
-            Ok(v) => batch(app, &v, &mut trace).await,
+            Ok(v) => batch(app, &v, &mut trace, None).await,
         };
         if let Some(res) = response {
             let mut bytes = serde_json::to_vec(&res)?;

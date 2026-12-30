@@ -180,6 +180,16 @@ fn error_code(e: &anyhow::Error) -> &'static str {
     "TRANSFER_IO_ERROR"
 }
 impl Transfers {
+    pub fn has_active(&self) -> bool {
+        self.sweep();
+        self.0
+            .jobs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|job| !job.state.lock().unwrap().terminal())
+    }
+
     pub fn scope(&self, base: String, closing: CancellationToken) -> Scope {
         Scope {
             base,

@@ -1,5 +1,30 @@
 [
   {
+    "name": "mcp_close",
+    "description": "Turn OFF exactly one PC-MCP switch on this host, only when the user explicitly asks. master pauses the service but preserves LAN and public settings; lan disables only the LAN binding; public disables only the tunnel/proxy. Does not exit the app, shut down the PC, or turn anything on. May disconnect you. Use one authenticated, initialized HTTP/SSE request, not a batch. Accepted means scheduled after the reply, not verified complete. Never retry an uncertain result blindly.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "target": {"type": "string", "enum": ["master", "lan", "public"], "description": "The single switch to turn off. No default or all option."}
+      },
+      "required": ["target"]
+    }
+  },
+  {
+    "name": "mcp_update",
+    "description": "Check or update PC-MCP from its official GitHub stable release only. check queries GitHub; status reads local progress. Windows x64: download caches a verified package, install uses the verified cache and restarts PC-MCP, auto checks/downloads/installs/restarts. Use an initialized HTTP/SSE session for changes. Only install or auto with explicit user authorization. On confirmation_required, STOP, warn the user about losing the temporary public URL, wait for separate explicit approval, then use install with that confirmation_id in this session. Never auto-confirm. No custom URLs, versions or paths.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "action": {"type": "string", "enum": ["check", "status", "download", "install", "auto"]},
+        "confirmation_id": {"type": "string", "pattern": "^[0-9a-f]{32}$", "description": "One-time value for install only, after the user confirms the warning. Do not log or display."}
+      },
+      "required": ["action"]
+    }
+  },
+  {
     "name": "pc_info",
     "description": "Inspect this PC or manage running processes: hardware/OS summary, logical drives & free space, LAN IPs, running process list, or terminate a process by PID/name.",
     "inputSchema": {

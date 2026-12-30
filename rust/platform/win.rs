@@ -225,6 +225,33 @@ pub fn tray(app: &Arc<App>) -> Result<()> {
     ensure!(code == 0, "Cannot start Windows tray: {code}");
     Ok(())
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pcmcp_tray_ready() -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let Some(app) = TRAY.get().and_then(|(app, _)| app.upgrade()) else {
+            return 0;
+        };
+        if update::startup_ready(&app.dir).is_err() {
+            return 0;
+        }
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pcmcp_restart_pending() -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    if TRAY
+        .get()
+        .and_then(|(app, _)| app.upgrade())
+        .is_some_and(|app| app.restart.is_cancelled())
+    {
+        return 1;
+    }
+    0
+}
 #[unsafe(no_mangle)]
 unsafe extern "C" fn pcmcp_action(raw: *const c_char) -> *mut c_char {
     let call = || -> Result<V> {
@@ -1104,9 +1131,21 @@ pub async fn local_action(app: &App, p: &V) -> Result<V> {
             Ok(json!({"ok":true}))
         }
         #[cfg(target_arch = "x86_64")]
-        "download_update" => update::fetch_update(&app.dir, s(&p["version"])).await,
+        "download_update" => {
+            let _exclusive = app.remote.reserve()?;
+            ensure!(!app.restart.is_cancelled(), "正在重启，请稍后再试。");
+            update::fetch_update(&app.dir, s(&p["version"])).await
+        }
         #[cfg(target_arch = "x86_64")]
-        "install_update" => update::install(&app.dir, s(&p["version"])).await,
+        "install_update" => {
+            let _exclusive = app.remote.reserve()?;
+            let _config = app.actions.lock().await;
+            ensure!(!app.restart.is_cancelled(), "正在重启，请稍后再试。");
+            let _idle = app.remote.idle(app)?;
+            let result = update::install(&app.dir, s(&p["version"])).await?;
+            app.restart.cancel();
+            Ok(result)
+        }
         "open_update_folder" => {
             let folder = app.dir.join("updates");
             ensure!(

@@ -4,12 +4,20 @@ use anyhow::{Context, Result, ensure};
 use reqwest::{Client, StatusCode, Url, redirect::Policy};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+#[cfg(all(windows, target_arch = "x86_64"))]
+use std::sync::OnceLock;
 #[cfg(windows)]
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
 #[cfg(windows)]
 static PROGRESS: AtomicU8 = AtomicU8::new(0);
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+static STARTUP_REPORTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+static STARTUP_NONCE: OnceLock<Option<uuid::Uuid>> = OnceLock::new();
 
 #[cfg(windows)]
 #[unsafe(no_mangle)]
@@ -45,7 +53,7 @@ fn newer(version: &str, current: &str) -> Result<bool> {
     Ok(next > installed || (next == installed && !preview.is_empty()))
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Asset {
     url: String,
     size: u64,
@@ -286,10 +294,92 @@ pub async fn fetch_update(dir: &std::path::Path, version: &str) -> Result<Value>
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub async fn install(dir: &std::path::Path, version: &str) -> Result<Value> {
     let asset = confirmed_asset(version).await?;
+    install_asset(dir, version, asset, || true).await
+}
+
+/// Install only the asset whose digest was shown during the confirmation step.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub async fn install_pinned(
+    dir: &std::path::Path,
+    version: &str,
+    sha256: &str,
+    valid: impl Fn() -> bool,
+) -> Result<Value> {
+    ensure!(
+        sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+        "无效的更新包摘要。"
+    );
+    let asset = confirmed_asset(version).await?;
+    ensure!(
+        asset.sha256.eq_ignore_ascii_case(sha256),
+        "确认的更新包已变化。"
+    );
+    install_asset(dir, version, asset, valid).await
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+async fn install_asset(
+    dir: &std::path::Path,
+    version: &str,
+    asset: Asset,
+    valid: impl Fn() -> bool,
+) -> Result<Value> {
+    ensure!(valid(), "CONNECTION_CHANGED");
     let cached =
         win::verified_cache(dir, version, &asset).context("更新文件已变更或缺失，请重新下载。")?;
-    win::prepare(version, &asset, cached).await?;
+    win::prepare(dir, version, &asset, cached, valid).await?;
     Ok(json!({"restarting": true}))
+}
+
+/// Whether this process was launched by an updater that is waiting for startup.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn awaiting_startup() -> bool {
+    !STARTUP_REPORTED.load(Ordering::Acquire) && STARTUP_NONCE.get().and_then(|v| *v).is_some()
+}
+
+/// Capture the one-shot updater marker before any runtime threads start.
+/// The marker is removed so it cannot leak to unrelated child processes.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn capture_startup() -> bool {
+    STARTUP_NONCE
+        .get_or_init(|| {
+            let nonce = std::env::var_os(win::READY_ENV)
+                .and_then(|v| v.to_string_lossy().parse::<uuid::Uuid>().ok());
+            if nonce.is_some() {
+                // Called by main before the Tokio runtime is created.
+                unsafe { std::env::remove_var(win::READY_ENV) };
+            }
+            nonce
+        })
+        .as_ref()
+        .is_some()
+}
+
+/// A synchronous entry point called after the new server or tray is ready.
+/// Cleanup is deliberately performed on a short-lived worker so startup does
+/// not wait on a named pipe or on the old executable's process lifetime.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub fn startup_ready(dir: &std::path::Path) -> Result<()> {
+    if STARTUP_REPORTED.swap(true, Ordering::AcqRel) {
+        return Ok(());
+    }
+    let nonce = STARTUP_NONCE.get().and_then(|value| *value);
+    let dir = dir.to_owned();
+    if nonce.is_none() && !dir.join("updates").is_dir() {
+        return Ok(());
+    }
+    std::thread::Builder::new()
+        .name("pc-mcp-update-cleanup".into())
+        .spawn(move || {
+            if let Some(nonce) = nonce {
+                let _ = win::startup_ready(&dir, nonce);
+            } else {
+                // A 0.2.0–0.2.2 updater predates the ready handshake. Only
+                // reconcile a positively identified, completed transition.
+                let _ = win::legacy::reconcile(&dir);
+            }
+        })?;
+    Ok(())
 }
 
 pub fn helper(args: &[String]) -> Option<i32> {
@@ -305,6 +395,7 @@ pub fn helper(args: &[String]) -> Option<i32> {
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod win {
+    pub(super) mod legacy;
     use super::*;
     use sha2::{Digest, Sha256};
     use std::{
@@ -329,13 +420,12 @@ mod win {
         Foundation::WAIT_OBJECT_0,
         Storage::FileSystem::*,
         System::{
-            Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId},
+            Pipes::{GetNamedPipeClientProcessId, GetNamedPipeServerProcessId, WaitNamedPipeW},
             Threading::{
                 OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
                 QueryFullProcessImageNameW, WaitForSingleObject,
             },
         },
-        UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW},
     };
 
     fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
@@ -432,6 +522,79 @@ mod win {
     fn pipe_name(id: Uuid) -> String {
         format!(r"\\.\pipe\PC-MCP-update-{id}")
     }
+
+    pub(super) const READY_ENV: &str = "PC_MCP_UPDATE_READY";
+
+    fn ready_pipe_name(id: Uuid) -> String {
+        format!(r"\\.\pipe\PC-MCP-ready-{id}")
+    }
+
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    struct LaunchMode(String);
+
+    impl LaunchMode {
+        fn capture() -> Self {
+            let mode = std::env::args_os().nth(1);
+            let mode = mode.as_deref().and_then(OsStr::to_str).unwrap_or_default();
+            let mode = mode.trim_start_matches('-');
+            let mode = match mode {
+                "serve" => "serve",
+                "hidden" => "hidden",
+                "background" => "background",
+                _ => "tray",
+            };
+            Self(mode.to_owned())
+        }
+
+        fn args(&self) -> &'static [&'static str] {
+            match self.0.as_str() {
+                "serve" => &["--serve"],
+                "hidden" => &["--hidden"],
+                "background" => &["--background"],
+                _ => &[],
+            }
+        }
+
+        fn valid(&self) -> bool {
+            matches!(self.0.as_str(), "tray" | "serve" | "hidden" | "background")
+        }
+    }
+
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    struct UpdateRequest {
+        version: String,
+        asset: Asset,
+        target: PathBuf,
+        old_id: Id,
+        staged_id: Id,
+        backup_id: Id,
+        cache_path: PathBuf,
+        cache_id: Id,
+        launch: LaunchMode,
+    }
+
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    struct Cleanup {
+        target: PathBuf,
+        target_id: Id,
+        target_hash: String,
+        helper_id: Id,
+        helper_hash: String,
+        cache_path: PathBuf,
+        cache_id: Id,
+        cache_hash: String,
+    }
+
+    #[derive(Debug)]
+    struct StartupPending;
+
+    impl std::fmt::Display for StartupPending {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("新版仍在启动，保留回滚文件")
+        }
+    }
+
+    impl std::error::Error for StartupPending {}
 
     fn discard(file: &File) {
         let remove = FILE_DISPOSITION_INFO { DeleteFile: true };
@@ -540,8 +703,16 @@ mod win {
         Ok(())
     }
 
-    pub(super) async fn prepare(version: &str, asset: &Asset, mut cached: File) -> Result<()> {
+    pub(super) async fn prepare(
+        dir: &Path,
+        version: &str,
+        asset: &Asset,
+        mut cached: File,
+        valid: impl Fn() -> bool,
+    ) -> Result<()> {
         let target = image(&std::env::current_exe()?)?;
+        let cache_path = cache_path(dir, version, asset)?;
+        let cache_id = file_id(&cached)?;
         let id = Uuid::new_v4();
         let (mut staged, mut output) = create(target.with_file_name(format!("PC-MCP-{id}.part")))?;
         ensure!(
@@ -552,9 +723,9 @@ mod win {
         drop(output);
         drop(cached);
 
-        // The byte-for-byte helper copy doubles as the retained backup. Its
+        // The byte-for-byte helper copy doubles as a temporary backup. Its
         // filename supplies a rendezvous nonce, not authority to update anything.
-        let (mut original, _) = locked(&target, false)?;
+        let (mut original, old_id) = locked(&target, false)?;
         product(&target, crate::VERSION)?;
         let (mut backup, mut copy) = create(target.with_file_name(format!("PC-MCP-{id}.bak.exe")))?;
         io::copy(&mut original, &mut copy)?;
@@ -565,6 +736,19 @@ mod win {
             Some(backup_id) == backup.cleanup && digest(&guard)? == digest(&original)?,
             "更新助手校验失败。"
         );
+        let staged_id = locked(&staged.path, false)?.1;
+        let request = UpdateRequest {
+            version: version.to_owned(),
+            asset: asset.clone(),
+            target: target.clone(),
+            old_id,
+            staged_id,
+            backup_id,
+            cache_path: cache_path.clone(),
+            cache_id,
+            launch: LaunchMode::capture(),
+        };
+        ensure!(request.launch.valid(), "无效的启动模式。");
         let mut pipe = ServerOptions::new()
             .first_pipe_instance(true)
             .max_instances(1)
@@ -572,6 +756,7 @@ mod win {
             .create(pipe_name(id))?;
         let mut child = Command::new(&backup.path)
             .arg("--updater")
+            .env("PC_MCP_DATA_DIR", dir)
             .current_dir(target.parent().unwrap())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -586,12 +771,13 @@ mod win {
                     && child.try_wait()?.is_none(),
                 "更新助手身份不匹配。"
             );
-            let msg = serde_json::to_vec(&(version, asset))?;
+            let msg = serde_json::to_vec(&request)?;
             pipe.write_u32(msg.len() as u32).await?;
             pipe.write_all(&msg).await?;
             let mut ack = [0; 5];
             pipe.read_exact(&mut ack).await?;
             ensure!(&ack == b"READY", "更新助手未就绪。");
+            ensure!(valid(), "CONNECTION_CHANGED");
             pipe.write_all(b"GO").await?;
             // Windows can buffer asynchronous writes. Don't drop the server or
             // exit until the helper has actually consumed the commit message.
@@ -612,11 +798,7 @@ mod win {
         Ok(())
     }
 
-    // Resolve the target from the kernel-reported pipe server process, not from
-    // an argument, environment variable, config file or a caller-supplied PID.
-    fn server(pipe: &File) -> Result<(OwnedHandle, PathBuf)> {
-        let mut pid = 0;
-        ensure!(unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } != 0);
+    fn process_path(pid: u32) -> Result<(OwnedHandle, PathBuf)> {
         let handle = unsafe {
             OpenProcess(
                 PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
@@ -631,8 +813,23 @@ mod win {
         let mut buf = vec![0u16; 32768];
         let mut len = buf.len() as u32;
         ensure!(unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) } != 0);
-        let target = image(Path::new(&OsString::from_wide(&buf[..len as usize])))?;
-        Ok((process, target))
+        let path = image(Path::new(&OsString::from_wide(&buf[..len as usize])))?;
+        Ok((process, path))
+    }
+
+    // Resolve the target from the kernel-reported pipe server process, not from
+    // an argument, environment variable, config file or a caller-supplied PID.
+    fn server(pipe: &File) -> Result<(OwnedHandle, PathBuf)> {
+        let mut pid = 0;
+        ensure!(unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } != 0);
+        process_path(pid)
+    }
+
+    fn client(pipe: &impl AsRawHandle) -> Result<(u32, OwnedHandle, PathBuf)> {
+        let mut pid = 0;
+        ensure!(unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut pid) } != 0);
+        let (process, path) = process_path(pid)?;
+        Ok((pid, process, path))
     }
 
     // Rename the open, verified file itself. Never use a replace-existing move:
@@ -710,6 +907,11 @@ mod win {
             launch(target)
         })();
         if let Err(err) = result {
+            if err.downcast_ref::<StartupPending>().is_some() {
+                // The new process is still alive but has not confirmed startup.
+                // Keep both images and the .old transaction for manual recovery.
+                return Err(err);
+            }
             if moved {
                 // Roll back a failed hash check only if this is still our file.
                 let (failed, id) = locked(target, true)?;
@@ -719,7 +921,8 @@ mod win {
             rename(&previous, target).context("未能还原旧版本，请从备份恢复。")?;
             return Err(err.context("已恢复旧版本，请重新打开 PC-MCP。"));
         }
-        // The helper itself is the retained backup. Remove only the old image
+        // The helper is still available until the new process cleans it up.
+        // Remove only the old image
         // we still own by handle, not whatever a path happens to point at.
         discard(&previous);
         Ok(())
@@ -746,7 +949,7 @@ mod win {
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(target.parent().unwrap())?;
-        let (backup, _) = locked(&this, false)?;
+        let (backup, backup_id) = locked(&this, false)?;
         let (original, old_id) = locked(&target, false)?;
         let old_hash = digest(&backup)?;
         ensure!(digest(&original)? == old_hash, "父进程不是此 PC-MCP 版本。");
@@ -755,15 +958,48 @@ mod win {
         let mut len = [0; 4];
         pipe.read_exact(&mut len)?;
         let len = u32::from_be_bytes(len) as usize;
-        ensure!(len <= 1024);
+        ensure!((1..=1024 * 1024).contains(&len));
         let mut msg = vec![0; len];
         pipe.read_exact(&mut msg)?;
-        let (version, asset): (String, Asset) = serde_json::from_slice(&msg)?;
-        ensure!(newer(&version, crate::VERSION)? && asset.valid(&version));
+        let request: UpdateRequest = serde_json::from_slice(&msg)?;
+        let UpdateRequest {
+            version,
+            asset,
+            target: request_target,
+            old_id: request_old_id,
+            staged_id: request_staged_id,
+            backup_id: request_backup_id,
+            cache_path,
+            cache_id: request_cache_id,
+            launch,
+        } = request;
+        ensure!(
+            request_target == target
+                && request_old_id == old_id
+                && request_backup_id == backup_id
+                && launch.valid()
+                && newer(&version, crate::VERSION)?
+                && asset.valid(&version)
+        );
         let staged = this.with_file_name(format!("PC-MCP-{id}.part"));
         let (download, new_id) = locked(&staged, false)?;
-        ensure!(download.metadata()?.len() == asset.size && digest(&download)? == asset.sha256);
+        ensure!(
+            new_id == request_staged_id
+                && download.metadata()?.len() == asset.size
+                && digest(&download)? == asset.sha256
+        );
         product(&staged, &version)?;
+        ensure!(
+            cache_path == self::cache_path(&crate::config::data_dir()?, &version, &asset)?,
+            "更新缓存路径不匹配"
+        );
+        let (cache, actual_cache_id) = locked(&cache_path, false)?;
+        ensure!(
+            actual_cache_id == request_cache_id
+                && cache.metadata()?.len() == asset.size
+                && digest(&cache)? == asset.sha256
+        );
+        drop(cache);
         pipe.write_all(b"READY")?;
         let mut go = [0; 2];
         pipe.read_exact(&mut go)?;
@@ -772,16 +1008,46 @@ mod win {
         drop(pipe);
         ensure!(unsafe { WaitForSingleObject(parent.as_raw_handle(), 60000) } == WAIT_OBJECT_0);
         drop((original, download));
+        let pipe_runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let ready_pipe = {
+            let _enter = pipe_runtime.enter();
+            ServerOptions::new()
+                .first_pipe_instance(true)
+                .max_instances(1)
+                .reject_remote_clients(true)
+                .create(ready_pipe_name(id))?
+        };
+        let cleanup = Cleanup {
+            target: target.clone(),
+            target_id: new_id,
+            target_hash: asset.sha256.clone(),
+            helper_id: backup_id,
+            helper_hash: old_hash.clone(),
+            cache_path,
+            cache_id: request_cache_id,
+            cache_hash: asset.sha256.clone(),
+        };
         let result = replace(
             &target,
             &staged,
             (old_id, &old_hash),
             (new_id, &asset.sha256),
             |path| {
-                Command::new(path)
+                let mut command = Command::new(path);
+                command
+                    .args(launch.args())
                     .current_dir(path.parent().unwrap())
-                    .spawn()?;
-                Ok(())
+                    .env(READY_ENV, id.to_string());
+                let mut child = command.spawn()?;
+                match pipe_runtime.block_on(await_ready(ready_pipe, &cleanup, &mut child)) {
+                    Ok(()) => Ok(()),
+                    Err(err) if child.try_wait()?.is_none() => {
+                        Err(anyhow::Error::new(StartupPending).context(err))
+                    }
+                    Err(err) => Err(err),
+                }
             },
         );
         if let Err(err) = &result {
@@ -790,17 +1056,159 @@ mod win {
             {
                 discard(&file);
             }
-            let message = wide(format!("更新失败：{err:#}\n旧版备份：{}", this.display()));
-            unsafe {
-                MessageBoxW(
-                    ptr::null_mut(),
-                    message.as_ptr(),
-                    wide("PC-MCP").as_ptr(),
-                    MB_ICONERROR,
-                );
+            eprintln!("更新失败：{err:#}；旧版备份：{}", this.display());
+            return result;
+        }
+        Ok(())
+    }
+
+    async fn await_ready(
+        mut pipe: tokio::net::windows::named_pipe::NamedPipeServer,
+        cleanup: &Cleanup,
+        child: &mut std::process::Child,
+    ) -> Result<()> {
+        let bytes = serde_json::to_vec(&cleanup)?;
+        ensure!(bytes.len() <= 1024 * 1024, "更新确认信息过大。");
+        let child_id = child.id();
+        let handshake = async {
+            pipe.connect().await?;
+            let (pid, _client_process, client_path) = client(&pipe)?;
+            ensure!(pid == child_id, "新版启动进程身份不匹配。");
+            ensure!(client_path == cleanup.target, "新版启动进程身份不匹配。");
+            let _target = reopen(
+                &cleanup.target,
+                (cleanup.target_id, &cleanup.target_hash),
+                false,
+            )?;
+            let mut ready = [0; 5];
+            pipe.read_exact(&mut ready).await?;
+            ensure!(&ready == b"READY", "新版启动确认无效。");
+            pipe.write_u32(bytes.len() as u32).await?;
+            pipe.write_all(&bytes).await?;
+            pipe.flush().await?;
+            let mut ack = [0; 3];
+            pipe.read_exact(&mut ack).await?;
+            ensure!(&ack == b"ACK", "新版未确认清理记录。");
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            result=tokio::time::timeout(Duration::from_secs(60),handshake)=>result.context("等待新版启动确认超时")??,
+            result=async {
+                loop {
+                    if child.try_wait()?.is_some(){return Err::<(),_>(io::Error::other("新版未就绪就已退出"));}
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }=>result?,
+        }
+        ensure!(child.try_wait()?.is_none(), "新版在启动确认后退出。");
+        Ok(())
+    }
+
+    fn cleanup_after_helper(dir: &Path, nonce: Uuid, mut pipe: File) -> Result<()> {
+        let target = image(&std::env::current_exe()?)?;
+        let (server_process, server_path) = server(&pipe)?;
+        ensure!(
+            server_path != target
+                && server_path == target.with_file_name(format!("PC-MCP-{nonce}.bak.exe")),
+            "更新助手身份不匹配。"
+        );
+        pipe.write_all(b"READY")?;
+        let mut len = [0; 4];
+        pipe.read_exact(&mut len)?;
+        let len = u32::from_be_bytes(len) as usize;
+        ensure!((1..=1024 * 1024).contains(&len));
+        let mut bytes = vec![0; len];
+        pipe.read_exact(&mut bytes)?;
+        let cleanup: Cleanup = serde_json::from_slice(&bytes)?;
+        ensure!(
+            cleanup.target == target
+                && cleanup.target_id != cleanup.helper_id
+                && cleanup.target_id != cleanup.cache_id
+                && cleanup.cache_id != cleanup.helper_id
+                && cleanup.cache_hash == cleanup.target_hash
+        );
+        let _target = reopen(&target, (cleanup.target_id, &cleanup.target_hash), false)?;
+        let helper_guard = reopen(
+            &server_path,
+            (cleanup.helper_id, &cleanup.helper_hash),
+            false,
+        )?;
+        product(&cleanup.target, crate::VERSION)?;
+        let expected_cache = dir
+            .join("updates")
+            .join(format!("PC-MCP-{}-x64.exe", crate::VERSION));
+        ensure!(
+            cleanup.cache_path == expected_cache
+                && expected_cache != target
+                && expected_cache != server_path
+        );
+        pipe.write_all(b"ACK")?;
+        drop(pipe);
+        ensure!(
+            unsafe { WaitForSingleObject(server_process.as_raw_handle(), 60000) } == WAIT_OBJECT_0
+        );
+        drop(helper_guard);
+        retire(&server_path, cleanup.helper_id, &cleanup.helper_hash)?;
+        ensure!(
+            dir.join("updates").symlink_metadata()?.file_attributes()
+                & FILE_ATTRIBUTE_REPARSE_POINT
+                == 0
+        );
+        retire(&expected_cache, cleanup.cache_id, &cleanup.cache_hash)?;
+        Ok(())
+    }
+
+    // The image section can outlive the process briefly. Retry by identity,
+    // never by wildcard, and only for transient Windows sharing errors.
+    fn retire(path: &Path, id: Id, hash: &str) -> Result<()> {
+        for attempt in 0..=25 {
+            let result = reopen(path, (id, hash), true).and_then(|file| {
+                let remove = FILE_DISPOSITION_INFO { DeleteFile: true };
+                if unsafe {
+                    SetFileInformationByHandle(
+                        file.as_raw_handle(),
+                        FileDispositionInfo,
+                        ptr::from_ref(&remove).cast(),
+                        size_of::<FILE_DISPOSITION_INFO>() as u32,
+                    )
+                } == 0
+                {
+                    return Err(io::Error::last_os_error().into());
+                }
+                Ok(())
+            });
+            match result {
+                Err(e)
+                    if attempt < 25
+                        && e.downcast_ref::<io::Error>()
+                            .is_some_and(|e| matches!(e.raw_os_error(), Some(5 | 32 | 33))) =>
+                {
+                    std::thread::sleep(Duration::from_millis(120))
+                }
+                answer => return answer,
             }
         }
-        result
+        unreachable!()
+    }
+
+    pub(super) fn startup_ready(dir: &Path, nonce: Uuid) -> Result<()> {
+        let name = ready_pipe_name(nonce);
+        let mut pipe = None;
+        for _ in 0..60 {
+            let path = wide(&name);
+            if unsafe { WaitNamedPipeW(path.as_ptr(), 500) } != 0 {
+                pipe = Some(
+                    OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .security_qos_flags(SECURITY_IDENTIFICATION)
+                        .open(&name)?,
+                );
+                break;
+            }
+        }
+        let pipe = pipe.context("更新助手未等待新版启动确认。")?;
+        cleanup_after_helper(dir, nonce, pipe)
     }
 
     #[test]
@@ -829,6 +1237,21 @@ mod win {
         drop(pending);
         assert_eq!(std::fs::read(&staged)?, b"not our download");
         Ok(())
+    }
+
+    #[test]
+    fn launch_mode_does_not_carry_sensitive_arguments() {
+        for (mode, expected) in [
+            ("tray", &[][..]),
+            ("serve", &["--serve"][..]),
+            ("hidden", &["--hidden"][..]),
+            ("background", &["--background"][..]),
+        ] {
+            let mode = LaunchMode(mode.to_owned());
+            assert!(mode.valid());
+            assert_eq!(mode.args(), expected);
+        }
+        assert!(!LaunchMode("stdio --key secret".into()).valid());
     }
 
     #[tokio::test]

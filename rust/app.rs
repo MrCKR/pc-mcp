@@ -6,6 +6,9 @@ pub struct App {
     pub oauth: oauth::OAuth,
     pub jobs: jobs::Jobs,
     pub transfers: transfer::Transfers,
+    pub remote: remote::Controls,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub restart: CancellationToken,
     pub hub: external::Hub,
     pub tunnels: tunnels::Tunnels,
     pub audit: Mutex<VecDeque<V>>,
@@ -34,6 +37,9 @@ impl App {
             oauth: oauth::OAuth::open(&dir)?,
             jobs: jobs::Jobs::new(),
             transfers: transfer::Transfers::default(),
+            remote: remote::Controls::default(),
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            restart: CancellationToken::new(),
             hub: external::Hub::new(),
             tunnels: tunnels::Tunnels::new(&dir),
             audit: Mutex::default(),
@@ -144,7 +150,7 @@ impl App {
         json!({"appVersion":VERSION,"running":running,"listening":net["listening"],"serverError":net["serverError"],"actualPort":port,"localUrl":local,"httpEndpoints":endpoints,"lanInterfaces":net["lanInterfaces"],"lanUrl":lan,"lanError":net["lanError"],"lanDenial":self.denial.lock().unwrap().clone(),"localKeyUrl":direct(&local),"publicMcpUrl":public,"proxyOrigin":proxy,"proxyError":net["proxyError"],"directKeyUrl":direct(&public),"connectUrl":direct(if c["tunnelMode"]=="none"{&local}else{&public}),"settings":c,"tunnel":tunnel,"tokens":self.oauth.list(),"auditLog":self.audit.lock().unwrap().iter().take(20).cloned().collect::<Vec<_>>(),"genericJsonSnippet":serde_json::to_string_pretty(&snippet).unwrap_or_default(),"toolCount":tools.len(),"toolNames":tools.iter().map(|x|&x["name"]).collect::<Vec<_>>()})
     }
 
-    async fn save(
+    pub(crate) async fn save(
         &self,
         patch: &V,
         force: bool,
@@ -152,6 +158,8 @@ impl App {
         native: bool,
     ) -> Result<()> {
         let _guard = self.actions.lock().await;
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        ensure!(!self.restart.is_cancelled(), "Update restart pending");
         if let Some(ver) = expected {
             ensure!(
                 self.revision.load(Ordering::SeqCst) == ver,
@@ -290,6 +298,7 @@ impl App {
             }
             "tunnel_reconnect" => {
                 let _guard = self.actions.lock().await;
+                self.revision.fetch_add(1, Ordering::SeqCst);
                 let c = self.get();
                 ensure!(
                     self.network.read().unwrap()["listening"] == true,
