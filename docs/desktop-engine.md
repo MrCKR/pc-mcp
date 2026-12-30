@@ -1,6 +1,6 @@
-# Windows 桌面引擎 · 0.2.0
+# Windows 桌面引擎 · 0.2.1
 
-仍使用同一个 EXE 和原有 14 个 MCP 工具。无需单独安装桌面服务或打开新的网络端口。
+桌面引擎与 MCP 主进程使用同一个 EXE。Windows 版含 15 个 MCP 工具，无需单独安装桌面服务或打开新的网络端口。
 
 ## 调用方式
 
@@ -41,7 +41,7 @@ RC.17 在本机出现 DXGI 纯色帧且本地区域截图不再回退的问题�
 
 ```cmd
 cl /nologo /EHsc /std:c++17 /MT /utf-8 /DUNICODE /D_UNICODE /DNOMINMAX /Fo:target\dual-marker.obj /Fe:target\dual-marker.exe test\dual-monitor-fixture.cpp user32.lib gdi32.lib dwmapi.lib wtsapi32.lib
-python -I -B test/dual-monitor.py dist/PC-MCP-0.2.0-x64.exe target/dual-marker.exe --markers
+python -I -B test/dual-monitor.py dist/PC-MCP-0.2.1-x64.exe target/dual-marker.exe --markers
 ```
 
 ## 兼容与安全边界
@@ -70,8 +70,8 @@ MCP → Rust 桌面调度 / 会话历史 / 坐标转换
 
 ```cmd
 cl /nologo /EHsc /std:c++17 /MT /utf-8 /DUNICODE /D_UNICODE /Fo:target\fixture.obj /Fe:target\fixture.exe test\capture-fixture.cpp user32.lib gdi32.lib
-python -I -B test/capture-route.py dist/PC-MCP-0.2.0-x64.exe target/fixture.exe
-python -I -B test/desktop-engine.py dist/PC-MCP-0.2.0-x64.exe target/fixture.exe --idle --stall
+python -I -B test/capture-route.py dist/PC-MCP-0.2.1-x64.exe target/fixture.exe
+python -I -B test/desktop-engine.py dist/PC-MCP-0.2.1-x64.exe target/fixture.exe --idle --stall
 ```
 
 基准使用私有 Windows Job Object 统计同一 stdio 服务启动的所有工作子进程，包括已经退出的短进程；每组 13 次，首次耗时单列，后续 12 次取中位数。不是多屏、4K、GPU 游戏或跨网络实测。

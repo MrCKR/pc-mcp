@@ -36,7 +36,7 @@ TIMEOUT = 8
 MAX_BODY = 2 * 1024 * 1024
 IDS = itertools.count(1)
 NOTIFY = {'jsonrpc': '2.0', 'method': 'notifications/initialized', 'params': {}}
-TOOLS = set('pc_info fs_read fs_write fs_edit fs_list fs_ops fs_search fs_download shell_exec job_manage'.split())
+TOOLS = set('pc_info fs_read fs_write fs_edit fs_list fs_ops fs_search fs_download fs_transfer shell_exec job_manage'.split())
 if WINDOWS:
     TOOLS.update(('screen_capture', 'window_app', 'gui_action', 'clipboard'))
 

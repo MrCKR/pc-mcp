@@ -24,11 +24,11 @@ struct Listener {
     binding: V,
     closing: CancellationToken,
 }
-type Streams = HashMap<String, (String, V, mpsc::Sender<V>)>;
+type Streams = HashMap<String, (String, V, mpsc::Sender<V>, CancellationToken)>;
 #[derive(Default)]
 pub struct Clients {
     admin: Mutex<HashMap<String, Instant>>,
-    sessions: Mutex<HashMap<String, (String, V)>>,
+    sessions: Mutex<HashMap<String, (String, V, CancellationToken)>>,
     deleted: Mutex<VecDeque<String>>,
     streams: Mutex<Streams>,
     rate: Mutex<HashMap<IpAddr, (Instant, u32)>>,
@@ -109,6 +109,7 @@ pub async fn supervise(app: Arc<App>) {
         if app.stop.is_cancelled() {
             break;
         }
+        app.transfers.sweep();
         let seq = app.dirty.load(Ordering::SeqCst);
         let cfg = app.get();
         let bind = s(&cfg["bindHost"])
@@ -387,6 +388,7 @@ async fn request(
     let endpoint = s(&c["endpointPath"]);
     let messages = format!("{endpoint}/messages");
     let mcp = path == endpoint || path == messages;
+    let binary = !mcp && path.starts_with("/transfer/");
     if lan {
         let deny = lan_denial(
             enabled && listener.binding == c["lanBinding"],
@@ -412,7 +414,7 @@ async fn request(
             },
         );
     }
-    if lan && !mcp {
+    if lan && !mcp && !binary {
         return err(404, "Not Found");
     }
     if !enabled {
@@ -448,6 +450,42 @@ async fn request(
     {
         return err(403, "Invalid origin");
     }
+    // Never derive a transfer destination from an arbitrary Host / X-Forwarded-Host.
+    // The LAN and loopback origins come from the bound listener; tunnels and
+    // proxy prefixes are provided by the local configuration, not the caller.
+    let transfer_base = if lan {
+        format!("http://{}", listener.addr)
+    } else if local && !proxy {
+        // `local` already checked the exact loopback hostname and bound port.
+        format!("http://{host}")
+    } else if !proxy
+        && !forwarded
+        && listener.addr.ip().is_ipv4()
+        && matches!(listener.addr.ip(),IpAddr::V4(v4) if v4.is_private())
+        && host == listener.addr.to_string()
+    {
+        format!("http://{}", listener.addr)
+    } else if proxy || c["tunnelMode"] != "custom" {
+        app.origin(&c)
+    } else {
+        String::new()
+    };
+    if binary {
+        if !origin.is_empty()
+            || req.uri.query().is_some()
+            || transfer_base.is_empty()
+            || req.headers.get_all("authorization").iter().count() != 1
+        {
+            return err(404, "Not Found");
+        }
+        return add(
+            app.transfers
+                .http(&transfer_base, &req, body, bearer(&req))
+                .await,
+            "cache-control",
+            "private, no-store, no-transform",
+        );
+    }
     let cross = !lan && path != "/oauth/authorize";
     let mut res = if cross && req.method == Method::OPTIONS {
         StatusCode::NO_CONTENT.into_response()
@@ -459,7 +497,10 @@ async fn request(
             .route(&req, &bytes, &c, &base, &ip.to_string())
             .unwrap_or_else(|| err(404, "Not Found"))
     } else {
-        rpc(&listener, &req, body, &c, &base, ip, local).await
+        let scope = app.transfers.scope(transfer_base, listener.closing.clone());
+        transfer::SCOPE
+            .scope(scope, rpc(&listener, &req, body, &c, &base, ip, local))
+            .await
     };
     if cross && !origin.is_empty() {
         for (k, v) in [
@@ -570,7 +611,7 @@ async fn rpc(
     let source = |transport: &str| protocol::source(&client, conn, transport, &ip.to_string());
     let owner = format!("{:?}:{cid}", l.kind);
     let session = cl.sessions.lock().unwrap().get(wire).cloned();
-    if session.as_ref().is_some_and(|(id, _)| id != &owner) {
+    if session.as_ref().is_some_and(|(id, _, _)| id != &owner) {
         return err(403, "Session client mismatch");
     }
     if is_messages && req.method != Method::POST {
@@ -578,7 +619,10 @@ async fn rpc(
     }
     if req.method == Method::DELETE {
         if !wire.is_empty() {
-            cl.sessions.lock().unwrap().remove(wire);
+            if let Some((_, trace, closed)) = cl.sessions.lock().unwrap().remove(wire) {
+                closed.cancel();
+                app.transfers.disconnect(s(&trace["session"]));
+            }
             let mut deleted = cl.deleted.lock().unwrap();
             deleted.push_front(wire.into());
             deleted.truncate(1024)
@@ -606,11 +650,31 @@ async fn rpc(
         let id = Uuid::new_v4().to_string();
         let (tx, rx) = mpsc::channel(16);
         let mut streams = cl.streams.lock().unwrap();
-        streams.retain(|_, (_, _, x)| !x.is_closed());
+        streams.retain(|_, (_, trace, x, gone)| {
+            if x.is_closed() {
+                gone.cancel();
+                app.transfers.disconnect(s(&trace["session"]));
+                false
+            } else {
+                true
+            }
+        });
         if streams.len() >= 256 {
             return err(429, "SSE session limit");
         }
-        streams.insert(id.clone(), (owner, source("sse"), tx));
+        let trace = source("sse");
+        let session_id = s(&trace["session"]).to_owned();
+        let transfers = app.transfers.clone();
+        let sender = tx.clone();
+        let closed = l.closing.clone();
+        let gone = CancellationToken::new();
+        let on_close = gone.clone();
+        tokio::spawn(async move {
+            tokio::select! {_=closed.cancelled()=>{},_=sender.closed()=>{}}
+            on_close.cancel();
+            transfers.disconnect(&session_id);
+        });
+        streams.insert(id.clone(), (owner, trace, tx, gone));
         let suffix = if cid == "url-key" {
             format!("&key={}", tag(&key))
         } else {
@@ -643,7 +707,8 @@ async fn rpc(
     }
     if is_messages {
         let id = form(query, "sessionId");
-        let Some((client_id, mut trace, tx)) = cl.streams.lock().unwrap().get(&id).cloned() else {
+        let Some((client_id, mut trace, tx, gone)) = cl.streams.lock().unwrap().get(&id).cloned()
+        else {
             return err(404, "SSE session not found");
         };
         if client_id != owner {
@@ -654,8 +719,9 @@ async fn rpc(
         }
         let app = app.clone();
         let closing = l.closing.clone();
+        let scope = transfer::SCOPE.with(Clone::clone).for_session(gone);
         tokio::spawn(async move {
-            let result = tokio::select! {_=closing.cancelled()=>return,_=tx.closed()=>return,r=protocol::batch(&app,&data,&mut trace)=>r};
+            let result = tokio::select! {_=closing.cancelled()=>return,_=tx.closed()=>return,r=transfer::SCOPE.scope(scope,protocol::batch(&app,&data,&mut trace))=>r};
             if let Some(row) = app.clients.streams.lock().unwrap().get_mut(&id) {
                 row.1 = trace
             }
@@ -671,27 +737,44 @@ async fn rpc(
         || data
             .as_array()
             .is_some_and(|a| a.iter().any(|x| x["method"] == "initialize"));
-    let mut trace = if init {
-        source("http")
-    } else {
-        session.map(|(_, v)| v).unwrap_or_else(|| source("http"))
+    let (mut trace, closed) = match (init, session) {
+        (true, _) => (source("http"), CancellationToken::new()),
+        (false, Some((_, trace, closed))) => (trace, closed),
+        (false, None) => {
+            // Stateless calls still support the existing tools. They cannot
+            // create a ticket or invent a resumable session by sending an ID.
+            let closed = CancellationToken::new();
+            closed.cancel();
+            (source("http"), closed)
+        }
     };
     trace["connection"] = json!(conn);
     trace["ip"] = json!(ip);
-    let result = protocol::batch(app, &data, &mut trace).await;
+    let scope = transfer::SCOPE
+        .with(Clone::clone)
+        .for_session(closed.clone());
+    let result = transfer::SCOPE
+        .scope(scope, protocol::batch(app, &data, &mut trace))
+        .await;
     let next = if init {
         Uuid::new_v4().to_string()
     } else {
         wire.to_owned()
     };
-    if !next.is_empty() && epoch == app.auth_epoch.load(Ordering::SeqCst) {
+    if !closed.is_cancelled() && !next.is_empty() && epoch == app.auth_epoch.load(Ordering::SeqCst)
+    {
         let mut sessions = cl.sessions.lock().unwrap();
         if sessions.len() >= 1024
+            && !sessions.contains_key(&next)
             && let Some(k) = sessions.keys().next().cloned()
+            && let Some((_, old, evicted)) = sessions.remove(&k)
         {
-            sessions.remove(&k);
+            evicted.cancel();
+            app.transfers.disconnect(s(&old["session"]));
         }
-        sessions.insert(next.clone(), (owner, trace));
+        if !closed.is_cancelled() && !cl.deleted.lock().unwrap().contains(&next) {
+            sessions.insert(next.clone(), (owner, trace, closed));
+        }
     }
     let res = match result {
         Some(r) => response(200, r),

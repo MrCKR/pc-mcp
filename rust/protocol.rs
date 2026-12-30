@@ -63,6 +63,9 @@ async fn tool(app: &App, name: &str, args: &V, source: &V) -> Result<V> {
         "PC-MCP service is currently paused."
     );
     match name {
+        "fs_transfer" => Ok(text(
+            app.transfers.control(args, s(&source["session"])).await?,
+        )),
         "pc_info" => {
             #[cfg(windows)]
             if args["action"] == "display_status" {
@@ -146,11 +149,21 @@ pub async fn dispatch(app: &App, message: &V, trace: &mut V) -> Option<V> {
             let base = format!(
                 "Connected directly to host {host:?} ({PLATFORM}) via PC-MCP (full-machine access). Use only actions the user authorizes. Long commands detach without being killed. Use job_manage with job_id, offset and stderr_offset. Jobs are shared; verify source before input or termination. For guarded file updates pass expected_sha256 from fs_ops(stat) and re-read on FILE_CONFLICT."
             );
-            let instructions = [description, s(&cfg["customInstructions"]), &base]
-                .into_iter()
-                .filter(|text| !text.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n\n");
+            let transfer_hint = if trace["transport"] == "stdio" {
+                ""
+            } else {
+                "For workspace ↔ this host, use fs_transfer (upload to host; download to workspace) in this MCP session. Your local execution environment must move raw bytes via the returned HTTP endpoint, not tool arguments. Check the origin, never follow redirects, disclose tokens, or send credentials to another host. Verify SHA-256 and POST /finish."
+            };
+            let instructions = [
+                description,
+                s(&cfg["customInstructions"]),
+                &base,
+                transfer_hint,
+            ]
+            .into_iter()
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
             json!({"protocolVersion":ver,"capabilities":{"tools":{"listChanged":false}},"serverInfo":info,"instructions":instructions})
         }
         _ if method.starts_with("notifications/") => return None,
@@ -177,14 +190,33 @@ pub async fn dispatch(app: &App, message: &V, trace: &mut V) -> Option<V> {
             if out["isError"].is_null() && out.is_object() {
                 out["isError"] = json!(false)
             }
-            let mut id = label(&args["job_id"]);
-            if name == "shell_exec"
+            let mut id = if name == "fs_transfer" {
+                String::new()
+            } else {
+                label(&args["job_id"])
+            };
+            if matches!(name, "shell_exec" | "fs_transfer")
                 && let Ok(v) = serde_json::from_str::<V>(s(&out["content"][0]["text"]))
             {
-                id = label(&v["job_id"])
+                id = label(
+                    &v[if name == "fs_transfer" {
+                        "transfer_id"
+                    } else {
+                        "job_id"
+                    }],
+                )
             }
             let mut log = app.audit.lock().unwrap();
-            log.push_front(json!({"time":now(),"tool":name.chars().take(100).collect::<String>(),"source":trace,"client":trace["client"],"jobId":id,"ok":out["isError"]!=true,"durationMs":start.elapsed().as_millis(),"summary":label(&args["action"])}));
+            let summary = if name == "fs_transfer"
+                && !matches!(
+                    s(&args["action"]),
+                    "upload" | "download" | "status" | "list" | "cancel" | "resume"
+                ) {
+                String::new()
+            } else {
+                label(&args["action"])
+            };
+            log.push_front(json!({"time":now(),"tool":name.chars().take(100).collect::<String>(),"source":trace,"client":trace["client"],"jobId":id,"ok":out["isError"]!=true,"durationMs":start.elapsed().as_millis(),"summary":summary}));
             log.truncate(60);
             out
         }

@@ -1,5 +1,7 @@
 //! Native file tools. All mutations (including desktop captures) share the same
 //! process-local path reservations. Never hold a registry mutex across I/O.
+pub(crate) mod transfer_io;
+
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{
     Engine,
@@ -252,6 +254,22 @@ struct Stage {
 }
 impl Stage {
     fn new(p: &Path, version: Option<&str>) -> Result<(Self, File)> {
+        Self::prepare(p, version, |dir, _creating| {
+            let mut builder = tempfile::Builder::new();
+            builder.prefix(".pc-mcp-").suffix(".tmp");
+            #[cfg(unix)]
+            if _creating {
+                use std::os::unix::fs::PermissionsExt;
+                builder.permissions(fs::Permissions::from_mode(0o666));
+            }
+            builder.tempfile_in(dir)
+        })
+    }
+    fn prepare(
+        p: &Path,
+        version: Option<&str>,
+        create: impl FnOnce(&Path, bool) -> io::Result<tempfile::NamedTempFile>,
+    ) -> Result<(Self, File)> {
         fs::create_dir_all(parent(p))?;
         let info = entry(p)?;
         if (version == Some("missing") && info.is_some())
@@ -286,14 +304,7 @@ impl Stage {
         } else {
             None
         };
-        let mut builder = tempfile::Builder::new();
-        builder.prefix(".pc-mcp-").suffix(".tmp");
-        #[cfg(unix)]
-        if original.is_none() {
-            use std::os::unix::fs::PermissionsExt;
-            builder.permissions(fs::Permissions::from_mode(0o666));
-        }
-        let (file, temp) = builder.tempfile_in(parent(&dest))?.into_parts();
+        let (file, temp) = create(parent(&dest), original.is_none())?.into_parts();
         Ok((
             Self {
                 temp,

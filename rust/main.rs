@@ -26,6 +26,7 @@ mod oauth;
 mod platform;
 mod protocol;
 mod server;
+mod transfer;
 mod tunnels;
 mod update;
 use app::App;

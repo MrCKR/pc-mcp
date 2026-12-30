@@ -21,7 +21,7 @@ int renderFixture(){
         FAILED(p.factory->CreateWicBitmapRenderTarget(raster.Get(),RenderTargetProperties(),&p.target)) ||
         FAILED(p.target->CreateSolidColorBrush(ColorF(ink),&p.brush))) return 1;
     J nic = {{"name","以太网"},{"address","192.168.10.18"},{"netmask","255.255.255.0"}};
-    p.snap = {{"running",true},{"toolCount",14},{"appVersion","0.2.0"},{"lanInterfaces",J::array({nic})},
+    p.snap = {{"running",true},{"toolCount",15},{"appVersion","0.2.1"},{"lanInterfaces",J::array({nic})},
         {"settings",{{"enabled",true},{"instanceName","开发电脑"},{"accessKey","example"},{"allowQueryKey",true},
         {"tunnelMode","none"},{"preferredTunnelMode","quick"},{"lanBinding",nic}}},
         {"tunnel",{{"status","stopped"}}},{"localUrl","http://127.0.0.1:17880/mcp"},{"genericJsonSnippet","sample"},
@@ -31,12 +31,12 @@ int renderFixture(){
     for(int page=0;page<13;page++){
         p.publicTab=page==1;p.settingsPage=page>=2;
         if(page==3) {
-            p.update={{"available",true},{"canInstall",true},{"version","0.2.1"}};
-            p.updateMessage=L"发现新版本 v0.2.1";
+            p.update={{"available",true},{"canInstall",true},{"version","0.2.2"}};
+            p.updateMessage=L"发现新版本 v0.2.2";
         }
         if(page==4) p.pending=Download;
         if(page==5) {
-            p.pending=None;p.update["downloaded"]=true;p.updateMessage=L"已校验  v0.2.1";
+            p.pending=None;p.update["downloaded"]=true;p.updateMessage=L"已校验  v0.2.2";
         }
         if(page==6) {
             p.update=nullptr;p.updateMessage.clear();p.display["state"]="failed";p.display["canRemoveDevice"]=true;

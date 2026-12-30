@@ -5,6 +5,7 @@ pub struct App {
     pub settings: RwLock<V>,
     pub oauth: oauth::OAuth,
     pub jobs: jobs::Jobs,
+    pub transfers: transfer::Transfers,
     pub hub: external::Hub,
     pub tunnels: tunnels::Tunnels,
     pub audit: Mutex<VecDeque<V>>,
@@ -32,6 +33,7 @@ impl App {
             settings: RwLock::new(cfg),
             oauth: oauth::OAuth::open(&dir)?,
             jobs: jobs::Jobs::new(),
+            transfers: transfer::Transfers::default(),
             hub: external::Hub::new(),
             tunnels: tunnels::Tunnels::new(&dir),
             audit: Mutex::default(),
@@ -187,6 +189,28 @@ impl App {
             self.auth_epoch.fetch_add(1, Ordering::SeqCst);
             self.clients.reset(old["accessKey"] != next["accessKey"]);
         }
+        if [
+            "enabled",
+            "accessKey",
+            "endpointPath",
+            "allowQueryKey",
+            "port",
+            "bindHost",
+            "lanBinding",
+            "proxyPort",
+            "tunnelMode",
+            "customPublicUrl",
+            "publicUrl",
+            "tunnelToken",
+            "tunnelName",
+            "ngrokAuthToken",
+            "ngrokDomain",
+        ]
+        .iter()
+        .any(|k| old[*k] != next[*k])
+        {
+            self.transfers.reset();
+        }
         if old["lanBinding"] != next["lanBinding"] {
             *self.denial.lock().unwrap() = V::Null;
         }
@@ -257,6 +281,7 @@ impl App {
                     None
                 })?;
                 self.auth_epoch.fetch_add(1, Ordering::SeqCst);
+                self.transfers.reset();
                 self.clients.reset(false)
             }
             "tunnel_reconnect" => {
@@ -295,6 +320,7 @@ impl App {
     }
     pub async fn shutdown(&self) {
         self.stop.cancel();
+        self.transfers.reset();
         #[cfg(windows)]
         platform::shutdown_desktop().await;
         self.tunnels.stop().await;

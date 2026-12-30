@@ -273,6 +273,23 @@
     }
   },
   {
+    "name": "fs_transfer",
+    "description": "Transfer binary files between the AI's local workspace and this remote PC, without local PC-MCP. Use an initialized HTTP/SSE MCP session. upload = local to remote (supply remote path, size, sha256); download = remote to local (remote path). Use local HTTP tooling with the temporary Bearer token against only the verified returned origin. Do not follow redirects or expose tokens. PUT chunks with Upload-Offset and X-Chunk-SHA256, GET with Range; POST /finish with JSON {sha256} after checking bytes. Use status/list/cancel/resume in this same session. No binary data in tool arguments.",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "action": {"type":"string","enum":["upload","download","status","list","cancel","resume"]},
+        "path": {"type":"string","description":"Path on this remote PC. Destination on upload, source on download. Never a path on the AI client."},
+        "size": {"type":"integer","minimum":0,"description":"Upload size in bytes, including 0 for an empty file."},
+        "sha256": {"type":"string","pattern":"^[0-9a-fA-F]{64}$","description":"Required upload SHA-256 computed locally from the source, not the existing destination."},
+        "expected_sha256": {"type":"string","pattern":"^(missing|[0-9a-fA-F]{64})$","description":"Destination version for upload. Defaults to missing: no overwrite. To replace, pass the existing remote file SHA-256."},
+        "transfer_id": {"type":"string","pattern":"^[0-9a-f]{32}$","description":"Task ID for status, cancel or resume. Resume rotates the temporary token."}
+      },
+      "required":["action"]
+    }
+  },
+  {
     "name": "shell_exec",
     "description": "Execute any PowerShell, CMD, or Bash command on this PC without sandbox restrictions. If execution exceeds wait_ms (default 25000ms), the process keeps running in the background and returns a job_id so cloud AI clients never suffer 60s HTTP timeouts.",
     "inputSchema": {
