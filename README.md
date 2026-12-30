@@ -1,23 +1,31 @@
-# PC-MCP 0.2.1 原生版
+# PC-MCP 0.2.2 原生版
 
 PC-MCP 使用 Rust 提供 MCP、Web 管理和后台作业，Windows 托盘由 Win32 + Direct2D / DirectWrite 绘制。Windows x64 分发一个 EXE，Linux x86_64 分发一个 ELF。普通运行无需安装 Electron、Node.js、WebView2、.NET、VC++ 运行库或浏览器引擎。只有打开高级 Web 控制台时才使用用户已有的浏览器。
 
 > **权限边界**：连接密码和 OAuth 授权代表程序所用账户的机器操作权限，包括文件、命令和桌面。请用普通账户运行，仅授权可信客户端。默认只绑定本机回环地址，局域网与公网为独立开关。局域网 HTTP 是明文；建议优先复制带 Bearer 请求头的 JSON，避免把含密码的直连网址放入日志、截图或聊天。
 
-## 新功能：工作区双向传输
+## 公网地址就绪检测
+
+适用于 Cloudflare 临时和固定隧道、Pinggy、ngrok、Tailscale Funnel 和自定义反代。**隧道注册不等于可以连接。** 托盘和 Web 管理页只在当前电脑通过自己的公网 MCP 地址收到本进程的一次性响应后才显示「已连通」和复制按钮。验证期间公网可能已经开放，已有连接与局域网入口不受此显示条件影响。
+
+- **解析中 → 验证中 → 已连通**：使用本机 DNS，按公网域名验证 HTTPS 证书，向完整 MCP 路径发送不带密码、令牌或 Cookie 的匿名 `POST`。预期收到 `401` 和本次挑战对应的独立响应；登录页面、单纯的 `401`、重定向或指向另一台电脑均不算通过。不会修改 DNS、跳过证书验证或将地址发送给外部检测网站。
+- **待重试**：显示原因，按 2、4、8、15、30 秒间隔重试，之后最多每 30 秒一次。等待 DNS 不会反复申请新地址。更改 MCP 路径会原地重验，重连、关闭或暂停会取消旧检测。通过后不持续轮询。这是从服务端所在网络进行的检测，不能保证所有客户端的 DNS 缓存都已更新。
+- **反向代理**：请将带路径前缀的请求正确转发至专用监听端口，保留请求头 `X-PC-MCP-Probe`、响应头 `X-PC-MCP-Proof` 和原始 `401` 状态。屏蔽匿名请求、改写 `401`、禁止回流或必须走出站代理的网络可能无法完成验证。配置修复后可以点「重新验证」，不重启外部反向代理。公网使用 HTTPS，明文探测仅限已配置的回环测试地址。
+
+## 工作区双向传输
 
 只需要在**远端**运行新版 PC-MCP。AI 使用 `fs_transfer` 申请单文件任务，再用本机已有 HTTP 能力上传或下载。文件字节不进入模型对话，不需要本机安装 PC-MCP、开端口或提供网盘链接。支持 4 MiB 分块、同会话断点续传、SHA-256 校验、取消与防覆盖。升级后重新连接并刷新工具列表。详见[双向传输示例和安全边界](docs/file-transfer.md)。
 
-## 下载稳定版 v0.2.1
+## 下载稳定版 v0.2.2
 
-[Windows x64 托盘版](https://github.com/MrCKR/pc-mcp/releases/download/v0.2.1/PC-MCP-0.2.1-x64.exe) · [Linux x86_64 无界面版](https://github.com/MrCKR/pc-mcp/releases/download/v0.2.1/pc-mcp-0.2.1-linux-x86_64) · [SHA-256 校验清单](https://github.com/MrCKR/pc-mcp/releases/download/v0.2.1/SHA256SUMS.txt) · [发布说明](https://github.com/MrCKR/pc-mcp/releases/tag/v0.2.1)
+[Windows x64 托盘版](https://github.com/MrCKR/pc-mcp/releases/download/v0.2.2/PC-MCP-0.2.2-x64.exe) · [Linux x86_64 无界面版](https://github.com/MrCKR/pc-mcp/releases/download/v0.2.2/pc-mcp-0.2.2-linux-x86_64) · [SHA-256 校验清单](https://github.com/MrCKR/pc-mcp/releases/download/v0.2.2/SHA256SUMS.txt) · [发布说明](https://github.com/MrCKR/pc-mcp/releases/tag/v0.2.2)
 
 从 0.1.x 升级前，请备份配置并退出旧程序。0.2.0 不再使用 Electron、Node.js 启动器或旧版 Linux 安装脚本；使用 stdio 或系统服务时，请把命令改为新程序的实际路径，并刷新 MCP 工具列表。
 
 ## 使用与迁移
 
-- Windows：退出旧程序后双击 `PC-MCP-0.2.1-x64.exe`。点击托盘图标打开面板，主开关控制所有入口，两个标签分别管理局域网和公网。点击齿轮可复制本机配置、检查更新、查看显示设备状态、切换登录启动；「高级设置与调用记录」在默认浏览器打开本机管理页。窗口关闭按钮只收起面板，选「退出」停止服务。
-- Linux：执行 `chmod +x pc-mcp-0.2.1-linux-x86_64` 后运行 `./pc-mcp-0.2.1-linux-x86_64 --serve`。需要常驻时可由现有进程管理器启动；程序不自动安装系统服务。另开一个终端执行 `--status` 查看本机连接密码（勿在录屏或公开日志中执行）。服务器管理页仅在本机开放；远程维护使用受信任的 SSH 端口转发到回环地址。
+- Windows：退出旧程序后双击 `PC-MCP-0.2.2-x64.exe`。点击托盘图标打开面板，主开关控制所有入口，两个标签分别管理局域网和公网。点击齿轮可复制本机配置、检查更新、查看显示设备状态、切换登录启动；「高级设置与调用记录」在默认浏览器打开本机管理页。窗口关闭按钮只收起面板，选「退出」停止服务。
+- Linux：执行 `chmod +x pc-mcp-0.2.2-linux-x86_64` 后运行 `./pc-mcp-0.2.2-linux-x86_64 --serve`。需要常驻时可由现有进程管理器启动；程序不自动安装系统服务。另开一个终端执行 `--status` 查看本机连接密码（勿在录屏或公开日志中执行）。服务器管理页仅在本机开放；远程维护使用受信任的 SSH 端口转发到回环地址。
 - 点击托盘面板或 Web 主页的「名称」，可一起编辑**名称、描述、提示词**。名称必填；描述和提示词可留空或清除。保存后客户端重新连接即可收到新内容，不需要重启服务。旧配置保留原名称和提示词。描述和提示词会发送给已连接的客户端，请勿填写密钥。提示词不是权限控制。
 - 默认管理页 `http://127.0.0.1:17880/__admin/`，默认 MCP 端点 `http://127.0.0.1:17880/mcp`。暂停后仍允许登录本机管理页恢复。新用户首次启动使用随机密码。双击已有原生实例时复用当前托盘；`--hidden` 隐藏启动，`--stdio` 直接使用标准输入输出，`--help` 查看命令。
 - 配置位置沿用 Windows `%APPDATA%\pc-mcp` 或 Linux `~/.pc-mcp`，可用 `PC_MCP_DATA_DIR` 隔离测试。保留 `settings.json` 和 `oauth.json`，首次试用前建议备份。旧版已开启的局域网、公网或外部服务配置可能在启动后恢复。不要让两个版本同时使用一个目录。旧版 stdio 桥接、登录启动和系统服务不会自动替换为新程序，切换后应重新复制配置、重新设定启动项。回退时退出新版，用原版程序及原配置备份恢复。
@@ -78,11 +86,14 @@ Windows 需要 Rust stable MSVC x64、Visual Studio 2022 Build Tools 的 C++ 工
 
 ```powershell
 pwsh -NoProfile -File scripts/build-native.ps1
-python -I -B test/native-smoke.py dist/PC-MCP-0.2.1-x64.exe
-python -I -B test/transfer-smoke.py dist/PC-MCP-0.2.1-x64.exe --large
+python -I -B test/native-smoke.py dist/PC-MCP-0.2.2-x64.exe
+python -I -B test/public-ready.py dist/PC-MCP-0.2.2-x64.exe
+python -I -B test/transfer-smoke.py dist/PC-MCP-0.2.2-x64.exe --large
 ```
 
 脚本只获取校验固定摘要的构建资源、编译、测试及复制单文件，不装驱动、不删除旧产物、不推送或发布。分开构建时先执行 `scripts/prepare-native.ps1`，再用 `cargo build --locked --release --target x86_64-pc-windows-msvc`。静态 CRT 由 `.cargo/config.toml` 指定。正式发版时同步 `Cargo.toml`、锁文件与 `native/pcmcp.rc` 版本。`test/render-tray.cpp` 使用设定的样例状态在 WIC 内存位图执行真实绘制，不读取用户桌面。
+
+可选执行 `node test/public-ready-ui.cjs`，在模拟 DOM 中验证 Web 状态、复制按钮与过期轮询响应处理。此项仅用于开发测试，用户运行 PC-MCP 无需 Node.js。`test/public-ready.py` 只用本地反代验证，不创建公网隧道；通过 WSL 测试时给 `scripts/smoke-wsl.py` 加 `--readiness` 即可。
 
 **设备回退隔离测试**：在 VS x64 开发者命令行中执行以下命令。测试编译生产版的卸载判断，但把枚举、读取标记和卸载操作替换成内存对象。若依赖表出现 SetupAPI、NewDev 或 CfgMgr32，请停止，不要运行。测试不访问真实设备，不是实际卸载验收。
 
@@ -100,6 +111,7 @@ Linux 原生构建需要 Rust、C 编译工具、musl 标准库及对应 C 工�
 cargo test --locked --target x86_64-unknown-linux-musl
 cargo build --locked --release --target x86_64-unknown-linux-musl
 python3 -I -B test/native-smoke.py target/x86_64-unknown-linux-musl/release/pc-mcp
+python3 -I -B test/public-ready.py target/x86_64-unknown-linux-musl/release/pc-mcp
 ```
 
 也可从 Windows 使用项目本地 Zig 和匹配的 Rust musl sysroot 交叉构建（`scripts/check-musl.ps1 -Action build -Release`），用 `scripts/smoke-wsl.py` 在指定 WSL 测试环境运行黑盒测试。测试使用临时配置、高位随机端口和回环连接，不进行真实的驱动安装、桌面输入、在线替换或公网隧道创建。

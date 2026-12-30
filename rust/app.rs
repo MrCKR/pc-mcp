@@ -70,17 +70,26 @@ impl App {
                 String::new()
             };
         }
-        let tun = self.tunnels.snapshot();
-        if tun["mode"] != cfg["tunnelMode"] || tun["status"] != "running" {
-            return String::new();
-        }
-        if cfg["tunnelMode"] == "named" {
-            s(&cfg["publicUrl"]).into()
-        } else {
-            s(&tun["dynamicUrl"]).to_owned()
-        }
+        self.tunnels.route_origin(s(&cfg["tunnelMode"]))
     }
     pub async fn snapshot(&self) -> V {
+        // Discover tools before taking the status snapshot, not between
+        // choosing a public address and rendering its connection state.
+        let discover = {
+            let cfg = self.settings.read().unwrap();
+            cfg["enabled"] == true
+                && cfg["externalMcps"]
+                    .as_array()
+                    .is_some_and(|v| !v.is_empty())
+                && self.network.read().unwrap()["listening"] == true
+        };
+        let tools = if discover {
+            tokio::time::timeout(Duration::from_millis(800), protocol::tools(self))
+                .await
+                .unwrap_or_else(|_| protocol::TOOLS.clone())
+        } else {
+            protocol::TOOLS.clone()
+        };
         let c = self.get();
         let net = self.network.read().unwrap().clone();
         let running = net["listening"] == true && c["enabled"] == true;
@@ -97,8 +106,16 @@ impl App {
         } else {
             String::new()
         };
-        let origin = self.origin(&c);
-        let public = if running && !origin.is_empty() {
+        let tunnel = self.tunnels.snapshot();
+        let origin = s(&tunnel["dynamicUrl"]);
+        let public = if running
+            && !origin.is_empty()
+            && tunnel["mode"] == c["tunnelMode"]
+            && tunnel["status"] == "running"
+            && tunnel["readiness"]["endpoint"] == ep
+            && (c["tunnelMode"] != "custom" || !proxy.is_empty() && c["customPublicUrl"] == origin)
+            && (c["tunnelMode"] != "named" || c["publicUrl"] == origin)
+        {
             format!("{origin}{ep}")
         } else {
             String::new()
@@ -123,21 +140,8 @@ impl App {
         .iter()
         .map(|(id, label, url)| json!({"id":id,"label":label,"url":url,"directUrl":direct(url)}))
         .collect();
-        // The UI must not hang on an offline external stdio program. Tool discovery
-        // for actual MCP requests retains its normal per-client deadlines.
-        let tools = if c["externalMcps"]
-            .as_array()
-            .is_some_and(|items| !items.is_empty())
-            && running
-        {
-            tokio::time::timeout(Duration::from_millis(800), protocol::tools(self))
-                .await
-                .unwrap_or_else(|_| protocol::TOOLS.clone())
-        } else {
-            protocol::TOOLS.clone()
-        };
         let snippet = json!({"mcpServers":{"pc-mcp":{"command":std::env::current_exe().unwrap_or_default(),"args":["--stdio"]}}});
-        json!({"appVersion":VERSION,"running":running,"listening":net["listening"],"serverError":net["serverError"],"actualPort":port,"localUrl":local,"httpEndpoints":endpoints,"lanInterfaces":net["lanInterfaces"],"lanUrl":lan,"lanError":net["lanError"],"lanDenial":self.denial.lock().unwrap().clone(),"localKeyUrl":direct(&local),"publicMcpUrl":public,"proxyOrigin":proxy,"proxyError":net["proxyError"],"directKeyUrl":direct(&public),"connectUrl":direct(if public.is_empty(){&local}else{&public}),"settings":c,"tunnel":self.tunnels.snapshot(),"tokens":self.oauth.list(),"auditLog":self.audit.lock().unwrap().iter().take(20).cloned().collect::<Vec<_>>(),"genericJsonSnippet":serde_json::to_string_pretty(&snippet).unwrap_or_default(),"toolCount":tools.len(),"toolNames":tools.iter().map(|x|&x["name"]).collect::<Vec<_>>()})
+        json!({"appVersion":VERSION,"running":running,"listening":net["listening"],"serverError":net["serverError"],"actualPort":port,"localUrl":local,"httpEndpoints":endpoints,"lanInterfaces":net["lanInterfaces"],"lanUrl":lan,"lanError":net["lanError"],"lanDenial":self.denial.lock().unwrap().clone(),"localKeyUrl":direct(&local),"publicMcpUrl":public,"proxyOrigin":proxy,"proxyError":net["proxyError"],"directKeyUrl":direct(&public),"connectUrl":direct(if c["tunnelMode"]=="none"{&local}else{&public}),"settings":c,"tunnel":tunnel,"tokens":self.oauth.list(),"auditLog":self.audit.lock().unwrap().iter().take(20).cloned().collect::<Vec<_>>(),"genericJsonSnippet":serde_json::to_string_pretty(&snippet).unwrap_or_default(),"toolCount":tools.len(),"toolNames":tools.iter().map(|x|&x["name"]).collect::<Vec<_>>()})
     }
 
     async fn save(

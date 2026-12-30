@@ -345,8 +345,17 @@ class Panel {
     bool customBind() const { return str(prefs(), "bindHost", "127.0.0.1") != "127.0.0.1"; }
     bool visible() const { return IsWindowVisible(hwnd) != FALSE; }
     bool busy() const { return pending != None; }
-    bool networkBusy() const {
-        return pending == Master || pending == Lan || pending == Public || pending == Reconnect || pending == Rotate || pending == EditKey;
+    bool changingPublic() const { return pending == Public || pending == Reconnect; }
+    bool networkBusy(bool pub) const {
+        return pending == Master || pending == Rotate || pending == EditKey || (pub ? changingPublic() : pending == Lan);
+    }
+    bool checking() const {
+        return ready() && running() && publicOn() && str(tunnel(),"status") == "checking" &&
+            str(tunnel(),"mode") == str(prefs(),"tunnelMode") && str(snap,"proxyError").empty();
+    }
+    const wchar_t* checkStage() const {
+        auto phase = str(field(tunnel(),"readiness"),"phase");
+        return phase == "dns" ? L"解析中" : phase == "retry" ? L"待重试" : L"验证中";
     }
     const Mode& mode() const {
         auto id = str(prefs(), publicOn() ? "tunnelMode" : "preferredTunnelMode");
@@ -355,9 +364,12 @@ class Panel {
     }
     const J& endpoint(bool pub) const {
         static const J empty;
-        if (ready() && running() && (pub ? publicOn() : lanOn())) {
-            for (const auto& e : field(snap, "httpEndpoints"))
-                if (str(e, "id") == (pub ? "public" : "lan")) return e;
+        if (!ready() || !running() || !(pub ? publicOn() : lanOn())) return empty;
+        if (pub && (changingPublic() || str(tunnel(),"status") != "running" ||
+                    str(tunnel(),"mode") != str(prefs(),"tunnelMode") || str(snap,"publicMcpUrl").empty())) return empty;
+        for (const auto& e : field(snap, "httpEndpoints")) {
+            if (str(e, "id") != (pub ? "public" : "lan")) continue;
+            if (!pub || str(e,"url") == str(snap,"publicMcpUrl")) return e;
         }
         return empty;
     }
@@ -371,7 +383,10 @@ class Panel {
         if (pending == Master) return L"切换中";
         if (!enabled()) return L"已暂停";
         if (!running()) return L"服务异常";
+        if (changingPublic()) return L"公网切换中";
+        if (checking()) return W(L"公网") + checkStage();
         if (live(true) || live(false)) return L"服务运行中";
+        if (publicOn()) return error(true).empty() ? L"公网连接中" : L"公网待检查";
         return customBind() ? L"自定义监听" : L"仅本机";
     }
     W error(bool pub) const {
@@ -383,6 +398,7 @@ class Panel {
             if (customBind()) return L"主服务已自定义监听。请先恢复 --bind 127.0.0.1。";
             return text(snap, "lanError");
         }
+        if (checking()) return {};
         s = text(snap, "proxyError");
         if (s.empty() && (publicOn() || str(tunnel(), "status") == "error")) s = text(tunnel(), "error");
         return s;
@@ -527,7 +543,7 @@ void Panel::selectBox(Id id, Box r, const W& title, bool active, const W& help) 
 void Panel::header() {
     box({0,0,width,44}, 0, 0x131316);
     box({0,44,width,1}, 0, border);
-    bool external = live(true) || live(false);
+    bool external = !checking() && !changingPublic() && (live(true) || live(false));
     unsigned state = !fault.empty() || (enabled() && !running()) ? red : external ? accent : running() ? ink : dim;
     dot(18,22,8,state,.05f);
     dot(18,22,5.5f,state,.10f);
@@ -543,12 +559,12 @@ void Panel::header() {
 
 void Panel::tab(bool pub, float x) {
     bool on = pub ? publicOn() : lanOn();
-    bool switching = pending == Master || (pub ? pending == Public || pending == Reconnect : pending == Lan);
+    bool switching = pending == Master || (pub ? changingPublic() : pending == Lan);
     bool ok = live(pub) && !switching;
     bool bad = !error(pub).empty();
     bool current = pub == publicTab;
     auto caption = switching ? L"切换中" : !ready() ? L"未就绪" : !enabled() && on ? L"已暂停" :
-        ok ? L"已开启" : bad ? L"请检查" : !on ? L"已关闭" : L"连接中";
+        ok ? L"已开启" : bad ? L"请检查" : !on ? L"已关闭" : pub && checking() ? checkStage() : L"连接中";
     unsigned tone = ok ? mint : switching || bad || (enabled() && on) ? amber : muted;
     Box r{x,113,177,31};
     bool over = region(pub ? PublicTab : LanTab, r, L"切换页签不会改变连接状态", true);
@@ -610,7 +626,8 @@ void Panel::network() {
     bool changing = pending == (pub ? Public : Lan);
     bool allowed = ready() && enabled() && !busy();
     const auto issue = error(pub);
-    bool hasUrl = live(pub) && !networkBusy();
+    bool verifying = pub && checking() && !changingPublic() && pending != Master && issue.empty();
+    bool hasUrl = live(pub) && !networkBusy(pub);
     bool hasDirect = hasUrl && direct(pub);
     box({13,159,366,211},10,card,border);
     label(pub ? L"公网穿透" : L"局域网直连", {26,166,83,29}, ink, 13, Bold);
@@ -622,12 +639,13 @@ void Panel::network() {
     else if (!issue.empty()) meta = !pub && customBind() ? L"自定义监听" : L"请检查";
     else if (!on) meta = L"已关闭";
     else if (!pub) meta = live(false) ? L"正在监听" : L"未连接";
-    else if (pending == Reconnect) meta = L"重新连接中…";
+    else if (pending == Reconnect) meta = method == "custom" ? L"重新验证中…" : L"重新连接中…";
+    else if (verifying) meta = checkStage();
     else if (yes(tunnel(),"installing") || yes(tunnel(),"installingNgrok")) {
         auto progress = number(tunnel(),yes(tunnel(),"installing") ? "installProgress" : "ngrokInstallProgress");
         meta = progress > 0 ? L"下载组件 " + std::to_wstring(progress) + L"%" : L"下载组件…";
     } else if (!live(true)) meta = L"正在连接…";
-    else if (method == "custom") meta = L"反代入口已开启";
+    else if (method == "custom") meta = L"反代入口已验证";
     else {
         W provider = m.label;
         if (method == "quick") {
@@ -642,9 +660,10 @@ void Panel::network() {
         toggle(Public,334,172,changing ? pendingOn : on, allowed && (on || running()), L"独立开启或关闭公网访问");
         label(L"穿透方式", {26,202,53,29}, muted, 11);
         selectBox(Method, {81,202,204,29}, m.label, allowed && !on, on ? L"关闭公网后可更换穿透方式" : L"选择公网穿透方式");
-        if (on && method != "custom") {
-            button(Reconnect, {293,203,72,27}, hasUrl && method == "quick" ? L"更换地址" : L"重连",
-                allowed && running() && str(tunnel(),"status") != "starting", false, L"重新连接公网隧道");
+        if (on) {
+            button(Reconnect, {293,203,72,27}, method == "custom" ? L"重新验证" : hasUrl && method == "quick" ? L"更换地址" : L"重连",
+                allowed && running() && str(tunnel(),"status") != "starting", false,
+                method == "custom" ? L"仅重新验证入口，不影响外部反代" : L"重新连接公网隧道");
         } else button(Admin, {293,203,72,27}, L"配置 ↗", !busy(), false, L"在本机管理面板配置公网凭据");
     } else {
         auto list = adapters(allAdapters);
@@ -671,12 +690,16 @@ void Panel::network() {
         button(Direct, {26,301,122,27}, L"复制直连地址", hasDirect, true, hasDirect ? L"完整 URL 包含连接密码" : L"已禁用 URL 密码，请使用 JSON 或纯地址");
         button(Plain, {155,301,102,27}, L"复制纯地址", true, false, L"地址不含密码，需另行配置认证");
         button(Json, {264,301,101,27}, L"复制 JSON", true, false, L"HTTP MCP 配置，含 Bearer 密码");
+    } else if (verifying) {
+        auto message = text(field(tunnel(),"readiness"),"message");
+        label(message.empty() ? L"正在验证公网入口" : message, {26,257,339,28}, ink, 13, Bold, Center);
+        label(L"公网可能已开放，验证通过后显示地址。", {26,286,339,25}, muted, 11, Normal, Center);
     } else {
         W empty = !ready() ? status() : !enabled() ? L"服务已暂停" : !issue.empty() ? L"连接不可用" :
-            networkBusy() ? L"正在应用设置…" : on ? L"等待连接地址…" : pub ? L"公网访问未开启" : L"局域网直连未开启";
+            networkBusy(pub) ? L"正在应用设置…" : on ? L"等待连接地址…" : pub ? L"公网访问未开启" : L"局域网直连未开启";
         label(empty, {26,257,339,28}, ink, 13, Bold, Center);
         W explain = !enabled() ? L"使用顶部总开关恢复服务" : !issue.empty() ? L"点击下方提示查看详情" :
-            on || networkBusy() ? L"连接就绪后将自动显示地址" : pub ? L"选择穿透方式后，打开右上方开关" : L"确认网卡后，打开右上方开关";
+            on || networkBusy(pub) ? L"连接就绪后将自动显示地址" : pub ? L"选择穿透方式后，打开右上方开关" : L"确认网卡后，打开右上方开关";
         label(explain, {26,286,339,25}, muted, 11, Normal, Center);
     }
     auto note = issue.empty() ? hint() : issue;
@@ -710,7 +733,7 @@ void Panel::settingsView() {
         !busy(),available,primary==Download?L"仅下载和校验，不中断当前服务":L"");
     box({13,177,366,63},10,card,border);
     label(L"本机 MCP 配置", {26,183,128,27}, ink, 12, Bold);
-    button(LocalHttp, {161,185,98,26}, L"复制 HTTP", ready() && !networkBusy() && !str(snap,"localUrl").empty(), false, L"复制本机 HTTP JSON（含密码）");
+    button(LocalHttp, {161,185,98,26}, L"复制 HTTP", ready() && !networkBusy(false) && !str(snap,"localUrl").empty(), false, L"复制本机 HTTP JSON（含密码）");
     button(LocalStdio, {266,185,99,26}, L"复制 stdio", ready() && !str(snap,"genericJsonSnippet").empty(), false, L"复制本机 stdio JSON");
     label(L"仅适用于本机。HTTP 配置含密码，请勿公开分享。", {26,211,339,24}, muted, 11);
     box({13,249,366,121},10,card,border);
@@ -843,7 +866,7 @@ void Panel::submit(Id id, J payload) {
     pendingOn = id == Master ? !enabled() : id == Public ? !publicOn() : !lanOn();
     action.start(std::move(payload));
     pending = id;
-    if (networkBusy()) conceal();
+    if (networkBusy(false) || changingPublic()) conceal();
     SetTimer(hwnd, workTimer,75,nullptr);
     redraw();
 }
@@ -918,8 +941,11 @@ void Panel::complete() {
             // A snapshot requested before a mutation may arrive after its reply.
             discardPoll = poll.active();
             nextPoll = 0;
-            if (!err.empty()) notify(err,true);
-            else {
+            if (!err.empty()) {
+                // A failed switch can still have invalidated the last public URL.
+                if (id == Public || id == Reconnect || id == Master) snap["publicMcpUrl"] = "";
+                notify(err,true);
+            } else {
                 accept(std::move(value));
                 auto issue = error(id == Public || id == Reconnect || id == Method);
                 if (id == Rotate || id == EditKey) notify(L"密码已更新，请重新配置客户端");
@@ -979,7 +1005,7 @@ void Panel::copy(const W& value, const W& label) {
 void Panel::copyEndpoint(Id id, bool pub) {
     bool local = id == LocalHttp;
     auto url = local ? str(snap,"localUrl") : str(endpoint(pub),"url");
-    if (!ready() || networkBusy() || url.empty()) return;
+    if (!ready() || networkBusy(!local && pub) || url.empty()) return;
     W name = local ? L"本机" : pub ? L"公网" : L"局域网";
     if (id == Json || local) {
         J server = {{"type","http"}, {"url",url}, {"headers",{{"Authorization","Bearer " + str(prefs(),"accessKey")}}}};
@@ -1235,7 +1261,7 @@ void Panel::trayMenu() {
     for (bool pub : {false,true}) {
         if (live(pub)) {
             W title = pub ? L"复制公网" : L"复制局域网";
-            item(pub ? CopyPublic : CopyLan,title + (direct(pub) ? L"直连地址（含密码）" : L"纯地址"),!networkBusy());
+            item(pub ? CopyPublic : CopyLan,title + (direct(pub) ? L"直连地址（含密码）" : L"纯地址"),!networkBusy(pub));
         }
     }
     item(CopyKey,L"复制连接密码",ready() && pending != Rotate && pending != EditKey);

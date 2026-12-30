@@ -593,7 +593,25 @@ async fn rpc(
                 s(&c["endpointPath"])
             )
         }
-        return add(err(401, "unauthorized"), "www-authenticate", &challenge);
+        let denied = add(err(401, "unauthorized"), "www-authenticate", &challenge);
+        // A matching one-shot probe only decorates the normal rejection. It
+        // never authenticates a client, starts a session or executes RPC.
+        if !lan
+            && req.method == Method::POST
+            && req.uri.path() == s(&c["endpointPath"])
+            && req.uri.query().is_none()
+            && !req.headers.contains_key("authorization")
+            && let Some(proof) = app
+                .tunnels
+                .answer_probe(header(req, "x-pc-mcp-probe"), l.kind == Kind::Proxy)
+        {
+            return add(
+                add(denied, "x-pc-mcp-proof", &proof),
+                "cache-control",
+                "no-store",
+            );
+        }
+        return denied;
     };
     cl.rate.lock().unwrap().remove(&ip);
     let is_messages = req.uri.path() != s(&c["endpointPath"]);

@@ -60,9 +60,10 @@ if (!window.pcMcp) {
       const timer = setInterval(async () => {
         if (document.hidden || pollInFlight) return
         pollInFlight = true
+        const epoch = publicEpoch
         try {
           const snap = await callWeb({ action: 'status' })
-          if (snap && snap.settings) cb(snap)
+          if (epoch === publicEpoch && snap?.settings) cb(snap)
         } catch {} finally {
           pollInFlight = false
         }
@@ -82,6 +83,8 @@ try { preferredChannel = window.localStorage.getItem('pc-mcp.channel') || '' } c
 let showVirtual = false
 let selectedAdapter = ''
 let pendingPublic = null
+// A slow status / settings response must not restore a URL from before a switch.
+let publicEpoch = 0
 let pendingMode = ''
 let pendingMaster = null
 let pendingLan = null
@@ -118,6 +121,7 @@ async function copyToClipboard(text, toastMsg) {
 }
 
 async function callAction(payload, { successToast = '', clearDirtyIds = [], checkTunnelStart = false, current = () => true } = {}) {
+  const epoch = publicEpoch
   try {
     const next = await window.pcMcp.invoke(payload)
     if (!current()) return null
@@ -131,7 +135,7 @@ async function callAction(payload, { successToast = '', clearDirtyIds = [], chec
         }, 350)
         return next
       }
-      render(next)
+      if (epoch === publicEpoch) render(next)
       if (next.serverError) {
         showToast(next.serverError, true)
         return next
@@ -235,6 +239,20 @@ function shutdownError(state) {
   return state.tunnel.status === 'error' && state.tunnel.mode === 'none' && state.tunnel.error
 }
 
+function checkStage({ tunnel, settings, running, proxyError }) {
+  if (!running || !settings.enabled || proxyError || settings.tunnelMode === 'none' ||
+      tunnel.mode !== settings.tunnelMode || tunnel.status !== 'checking') return ''
+  const phase = tunnel.readiness?.phase
+  return phase === 'dns' ? '解析中' : phase === 'retry' ? '待重试' : '验证中'
+}
+
+function publicEndpoint(state) {
+  const { tunnel, settings, running, publicMcpUrl } = state
+  if (pendingMaster !== null || pendingPublic || !running || !settings.enabled || !publicMcpUrl ||
+      settings.tunnelMode === 'none' || tunnel.mode !== settings.tunnelMode || tunnel.status !== 'running') return null
+  return state.httpEndpoints.find(item => item.id === 'public' && item.url === publicMcpUrl)
+}
+
 function renderProxyHint() {
   const port = Number($('proxyPort').value)
   const valid = port !== currentState.settings.port && port && $('proxyPort').checkValidity()
@@ -249,7 +267,8 @@ function renderTabs(state) {
     const selected = channel === preferredChannel
     const isLan = channel === 'lan'
     const saved = isLan ? Boolean(state.settings.lanBinding) : state.settings.tunnelMode !== 'none'
-    const live = state.running && Boolean(isLan ? state.lanUrl : state.publicMcpUrl)
+    const live = state.running && Boolean(isLan ? state.lanUrl : publicEndpoint(state))
+    const stage = !isLan && checkStage(state)
     const changing = pendingMaster !== null || (isLan ? pendingLan !== null : pendingPublic !== null)
     const paused = !state.settings.enabled && saved
     const trouble = isLan ? state.lanError : state.proxyError || state.tunnel.error
@@ -260,7 +279,7 @@ function renderTabs(state) {
     tab.classList.toggle('pending', Boolean(uncertain) || changing || (saved && !live && !paused))
     $(`${channel}Panel`).hidden = !selected
     $(`${channel}TabState`).textContent = changing ? '切换中' : uncertain ? '请检查' : paused ? '已暂停' : live ? '已开启'
-      : !saved ? '已关闭' : trouble ? '异常' : '连接中'
+      : !saved ? '已关闭' : stage || (trouble ? '异常' : '连接中')
   }
 }
 
@@ -276,8 +295,10 @@ function rememberChannel(channel) {
 }
 
 function activeEndpoint() {
-  if (pendingMaster !== null || (preferredChannel === 'lan' ? pendingLan !== null : pendingPublic !== null)) return null
-  return currentState?.httpEndpoints.find(item => item.id === preferredChannel && item.url)
+  if (!currentState) return null
+  if (preferredChannel === 'public') return publicEndpoint(currentState)
+  if (pendingMaster !== null || pendingLan !== null) return null
+  return currentState.httpEndpoints.find(item => item.id === preferredChannel && item.url)
 }
 
 function renderConnection() {
@@ -384,15 +405,21 @@ function render(state) {
 
   const dot = $('statusDot')
   const badge = $('statusBadge')
+  const stage = checkStage(state)
+  const publicLive = Boolean(publicEndpoint(state))
   dot.className = 'dot'
   badge.className = 'status-tag'
 
   if (!running || pendingMaster !== null) {
     badge.textContent = pendingMaster !== null ? '切换中' : settings.enabled ? '异常' : '已暂停'
-  } else if (state.publicMcpUrl || state.lanUrl) {
+  } else if (pendingPublic || stage) {
+    badge.textContent = pendingPublic ? '公网切换中' : `公网${stage}`
+  } else if (publicLive || state.lanUrl) {
     dot.classList.add('online')
     badge.classList.add('online')
     badge.textContent = '服务运行中'
+  } else if (settings.tunnelMode !== 'none') {
+    badge.textContent = state.proxyError || tunnel.error ? '公网待检查' : '公网连接中'
   } else {
     dot.classList.add('local')
     badge.textContent = settings.bindHost === '127.0.0.1' ? '仅本机' : '自定义监听'
@@ -434,14 +461,16 @@ function render(state) {
   else if (!wantOn) status.textContent = '已关闭'
   else if (tunnel.installing) status.textContent = formatInstallLabel(true, tunnel.installProgress, '下载组件')
   else if (tunnel.installingNgrok) status.textContent = formatInstallLabel(true, tunnel.ngrokInstallProgress, '下载 ngrok')
-  else if (pendingPublic) status.textContent = '正在连接…'
-  else if (state.publicMcpUrl) status.textContent = mode === 'custom' ? '反代入口已开启' : `${provider} · 已连通`
+  else if (pendingPublic) status.textContent = mode === 'custom' ? '正在验证…' : '正在连接…'
+  else if (stage) status.textContent = stage
+  else if (publicLive) status.textContent = mode === 'custom' ? '反代入口已验证' : `${provider} · 已连通`
   else status.textContent = state.proxyError || tunnel.error || tunnel.status === 'error' ? '连接失败' : '正在连接…'
 
   const reconnect = $('reconnectBtn')
-  reconnect.hidden = !on || !running || mode === 'custom' || pendingPublic !== null
-  reconnect.disabled = locked || busyButtons.has(reconnect) || tunnel.status === 'starting'
-  reconnect.textContent = state.publicMcpUrl && mode === 'quick' ? '更换地址' : '重连'
+  reconnect.hidden = !on || !running || pendingPublic !== null
+  reconnect.disabled = locked || pendingPublic !== null || tunnel.status === 'starting'
+  reconnect.textContent = mode === 'custom' ? '重新验证' : publicLive && mode === 'quick' ? '更换地址' : '重连'
+  reconnect.title = mode === 'custom' ? '仅重新验证入口，不影响外部反代' : '重新连接公网隧道'
   $('proxyHint').hidden = mode !== 'custom'
   renderProxyHint()
   const hint = $('publicHint')
@@ -449,6 +478,7 @@ function render(state) {
     ? '关闭公网后可更换穿透方式，不影响局域网。'
     : mode === 'named' && !manualNamedOpen && (!settings.publicUrl || !(settings.tunnelName || settings.tunnelToken))
       ? '先绑定域名或填写已有隧道，再打开公网开关。' : '打开开关即可启用公网访问，请妥善保管连接密码。'
+  if (stage && !pendingPublic) hint.textContent = `${tunnel.readiness?.message || '正在验证公网入口'}。公网可能已开放，验证通过后显示地址。`
   hint.hidden = !hint.textContent
   $('quickStateHint').textContent = '优先 Cloudflare，失败时尝试 Pinggy。'
   const quickInstallBtn = $('quickInstallBtn')
@@ -501,11 +531,12 @@ function render(state) {
     $('tsStatusText').textContent = 'Tailscale 未登录'
     $('openTsDownloadBtn').hidden = true
   } else {
-    $('tsStatusText').textContent = `${ts.url}${settings.endpointPath}`
+    $('tsStatusText').textContent = publicLive && settings.tunnelMode === 'tailscale' ? state.publicMcpUrl : 'Tailscale 已登录'
     $('openTsDownloadBtn').hidden = true
   }
 
-  const errMsg = shutdownError(state) || (settings.enabled && (on ? (mode === 'custom' ? state.proxyError : tunnel.error) : mode === 'named' && tunnel.loginError))
+  const publicError = stage ? '' : (mode === 'custom' && state.proxyError) || tunnel.error
+  const errMsg = shutdownError(state) || (settings.enabled && (on ? publicError : mode === 'named' && tunnel.loginError))
   $('tunnelError').hidden = !errMsg
   $('tunnelError').textContent = errMsg || ''
   $('settingsError').hidden = !state.serverError
@@ -617,8 +648,9 @@ $('lanToggle').addEventListener('change', async e => {
 })
 $('enabledToggle').addEventListener('change', async e => {
   pendingMaster = e.target.checked
+  pendingPublic = null // Ignore any earlier start / reconnect reply after a pause.
   render(currentState)
-  await callAction({ action: 'toggle_enabled', enabled: pendingMaster })
+  await changeNetwork({ action: 'toggle_enabled', enabled: pendingMaster })
   pendingMaster = null
   render(currentState)
 })
@@ -704,23 +736,36 @@ $('publicToggle').addEventListener('change', async e => {
     showToast(err.message, true)
     return
   }
-  // A stop can supersede a slow download/start. Ignore that start's late response.
-  const request = { enable, mode }
-  pendingPublic = request
-  render(currentState)
   const savedFields = enable ? Object.keys(settings) : []
   if (enable && mode === 'named') savedFields.push('oneClickHostname')
-  const next = await callAction({ action: 'save_settings', settings }, {
-    clearDirtyIds: savedFields, checkTunnelStart: enable, current: () => pendingPublic === request,
+  await changePublic({ enable, mode }, { action: 'save_settings', settings }, savedFields)
+})
+
+async function changeNetwork(payload, options = {}) {
+  const next = await callAction(payload, options)
+  if (options.current && !options.current()) return
+  publicEpoch++
+  if (!next?.settings) {
+    render({ ...currentState, publicMcpUrl: '' })
+    await callAction({ action: 'status' }, { current: options.current })
+  }
+}
+
+// A stop can supersede a slow download, start or reconnect.
+async function changePublic(request, payload, clearDirtyIds = []) {
+  pendingPublic = request
+  render(currentState)
+  await changeNetwork(payload, {
+    clearDirtyIds, checkTunnelStart: request.enable, current: () => pendingPublic === request,
   })
   if (pendingPublic !== request) return
   pendingPublic = null
-  if (!next) await callAction({ action: 'status' })
   render(currentState)
-})
+}
 $('proxyPort').addEventListener('input', renderProxyHint)
 $('reconnectBtn').addEventListener('click', () => {
-  void runButtonAction($('reconnectBtn'), { action: 'tunnel_reconnect' }, { checkTunnelStart: true })
+  if (pendingPublic || !currentState) return
+  void changePublic({ enable: true, mode: currentState.settings.tunnelMode }, { action: 'tunnel_reconnect' })
 })
 
 $('toggleManualNamedBtn').addEventListener('click', () => {
@@ -787,10 +832,11 @@ $('profileForm').addEventListener('submit', async event => {
   const settings = Object.fromEntries(changed.map(id => [id, $(id).value]))
   const controls = [...$('profileForm').elements]
   for (const el of controls) el.disabled = true
+  const epoch = publicEpoch
   try {
     const next = await window.pcMcp.invoke({ action: 'save_settings', settings })
     if (!next?.settings) throw new Error('未收到保存结果')
-    render(next)
+    if (epoch === publicEpoch) render(next)
     $('profileDialog').close()
     showToast('已保存，客户端重连后生效')
   } catch (err) {

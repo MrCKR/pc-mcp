@@ -22,6 +22,8 @@ use tokio::{
 };
 use uuid::Uuid;
 
+mod readiness;
+
 const CF: &str = "cloudflared";
 const NG: &str = "ngrok";
 const TS: &str = "tailscale";
@@ -45,7 +47,9 @@ struct Config {
 impl Config {
     fn from(s: &Value) -> Option<Self> {
         let mode = text(s, "tunnelMode");
-        if s["enabled"] != true || !matches!(mode, "quick" | "named" | "ngrok" | "tailscale") {
+        if s["enabled"] != true
+            || !matches!(mode, "quick" | "named" | "ngrok" | "tailscale" | "custom")
+        {
             return None;
         }
         let mut cfg = Self {
@@ -65,6 +69,12 @@ impl Config {
             cfg.domain = text(s, "publicUrl").into();
             if cfg.token.is_empty() && cfg.name.len() > 64 && cfg.name.starts_with("eyJ") {
                 cfg.token = std::mem::take(&mut cfg.name);
+            }
+        } else if mode == "custom" {
+            cfg.domain = text(s, "customPublicUrl").into();
+            cfg.port = s["proxyPort"].as_u64()?;
+            if cfg.domain.is_empty() {
+                return None;
             }
         } else if mode == NG {
             cfg.token = text(s, "ngrokAuthToken").into();
@@ -98,6 +108,8 @@ struct Core {
     dir: PathBuf,
     state: Mutex<Value>,
     downloads: Gate<()>,
+    endpoint: watch::Sender<String>,
+    challenge: Mutex<Option<readiness::Challenge>>,
 }
 
 pub struct Tunnels {
@@ -111,7 +123,7 @@ pub struct Tunnels {
 impl Tunnels {
     pub fn new(data_dir: &Path) -> Self {
         let state = json!({
-            "mode":"none", "status":"stopped", "error":"", "dynamicUrl":"", "quickUrl":"",
+            "mode":"none", "status":"stopped", "error":"", "dynamicUrl":"", "quickUrl":"", "readiness":null,
             "installing":false, "installProgress":0, "installingNgrok":false, "ngrokInstallProgress":0,
             "binaryInstalled":false, "binaryPath":CF, "ngrokInstalled":false, "ngrokPath":NG,
             "authenticated":false, "loginState":"idle", "loginUrl":"", "loginError":"",
@@ -122,6 +134,8 @@ impl Tunnels {
                 dir: std::path::absolute(data_dir).unwrap_or_else(|_| data_dir.into()),
                 state: Mutex::new(state),
                 downloads: Gate::new(()),
+                endpoint: watch::channel("/mcp".to_owned()).0,
+                challenge: Mutex::new(None),
             }),
             run: Gate::default(),
             login: Gate::default(),
@@ -160,13 +174,38 @@ impl Tunnels {
         }
         let mut view = self.core.state.lock().unwrap().clone();
         view.as_object_mut().unwrap().remove("configuredBin");
+        view.as_object_mut().unwrap().remove("routeOrigin");
         view
+    }
+
+    // Private routing can serve a real remote request even if this host
+    // cannot yet resolve its own domain. Only advertise a verified address.
+    pub fn route_origin(&self, mode: &str) -> String {
+        let state = self.core.state.lock().unwrap();
+        if state["mode"] == mode {
+            text(&state, "routeOrigin").into()
+        } else {
+            String::new()
+        }
     }
 
     pub async fn sync(&self, settings: &Value, force: bool) -> Result<()> {
         let mut run = self.run.lock().await;
         let requested = Config::from(settings);
         self.core.state.lock().unwrap()["configuredBin"] = json!(text(settings, "tunnelBin"));
+        let endpoint = settings["endpointPath"].as_str().unwrap_or("/mcp");
+        // Editing the endpoint invalidates the probe, not the Quick Tunnel.
+        self.core.endpoint.send_if_modified(|old| {
+            if old == endpoint {
+                return false;
+            }
+            *old = endpoint.to_owned();
+            let mut state = self.core.state.lock().unwrap();
+            if !text(&state, "routeOrigin").is_empty() {
+                readiness::reset_view(&mut state);
+            }
+            true
+        });
         if !force && run.0 == requested && run.1.0.as_ref().is_some_and(|h| !h.is_finished()) {
             return Ok(());
         }
@@ -364,6 +403,8 @@ impl Core {
         let mut s = self.state.lock().unwrap();
         s["mode"] = json!(mode);
         s["status"] = json!(status);
+        s["readiness"] = Value::Null;
+        s["routeOrigin"] = json!(url);
         s["dynamicUrl"] = json!(url);
         s["quickUrl"] = json!(if mode == "quick" { url } else { "" });
         s["error"] = json!(error);
@@ -1034,7 +1075,11 @@ impl Core {
         running: &mut bool,
     ) -> Result<()> {
         let mut reason = None;
-        let result = stream(cmd, false, |raw| {
+        // Keep draining logs during propagation. If the child exits or is
+        // cancelled, a pending check is dropped before another can start.
+        let (tx, rx) = oneshot::channel();
+        let mut announced = Some(tx);
+        let process = stream(cmd, false, |raw| {
             let line = ANSI.replace_all(raw, "");
             if provider == TS
                 && let Some(url) = WEB
@@ -1051,13 +1096,22 @@ impl Core {
                 }
                 reason = Some(msg);
             } else if !*running && let Some(url) = ready_url(provider, expected, &line) {
-                self.update(&cfg.mode, "running", &url, "");
+                if let Some(tx) = announced.take() {
+                    let _ = tx.send(url);
+                }
                 *running = true;
                 reason = None;
             }
             Ok(*running)
-        })
-        .await;
+        });
+        let result = tokio::select! {
+            biased;
+            result=process=>result,
+            _=async {
+                if let Ok(url)=rx.await{self.watch_route(&cfg.mode,&url).await;}
+                std::future::pending::<()>().await;
+            }=>unreachable!(),
+        };
         if let Some(error) = reason {
             bail!("{error}");
         }
@@ -1190,6 +1244,10 @@ impl Core {
         let mode = &cfg.mode;
         if !(1024..=65535).contains(&cfg.port) {
             self.update(mode, "error", "", "穿透端口无效。");
+            return;
+        }
+        if mode == "custom" {
+            self.watch_route(mode, &cfg.domain).await;
             return;
         }
         if mode == "named"

@@ -11,6 +11,7 @@ parser.add_argument('distro')
 parser.add_argument('binary', type=Path)
 parser.add_argument('--unit', action='store_true')
 parser.add_argument('--transfer', action='store_true')
+parser.add_argument('--readiness', action='store_true')
 args = parser.parse_args()
 binary = args.binary.read_bytes()
 if binary[:4] != b'\x7fELF':
@@ -19,9 +20,14 @@ payload = io.BytesIO()
 with tarfile.open(mode='w', fileobj=payload, format=tarfile.GNU_FORMAT) as archive:
     archive.add(args.binary, arcname='pc-mcp')
     archive.add(Path(__file__).resolve().parents[1] / 'test' / 'native-smoke.py', arcname='smoke.py')
-    if args.transfer:
+    if args.transfer or args.readiness:
         root=Path(__file__).resolve().parents[1]
-        for name in ('test/native-smoke.py','test/transfer-smoke.py','scripts/transfer.py'):
+        support = ['test/native-smoke.py']
+        if args.transfer:
+            support.extend(['test/transfer-smoke.py', 'scripts/transfer.py'])
+        if args.readiness:
+            support.append('test/public-ready.py')
+        for name in support:
             archive.add(root/name,arcname=name)
 script = '''set -eu
 d=$(mktemp -d /tmp/pc-mcp-smoke.XXXXXXXX)
@@ -37,6 +43,8 @@ script += ('timeout 90 ./pc-mcp --test-threads=2' if args.unit else
            './pc-mcp --version; timeout 90 python3 -I -B smoke.py ./pc-mcp')
 if args.transfer and not args.unit:
     script += '\ntimeout 90 python3 -I -B test/transfer-smoke.py ./pc-mcp --large'
+if args.readiness and not args.unit:
+    script += '\ntimeout 45 python3 -I -B test/public-ready.py ./pc-mcp'
 process = subprocess.run(['wsl.exe', '-d', args.distro, '--exec', '/bin/sh', '-c', script],
                          input=payload.getvalue(), timeout=115)
 raise SystemExit(process.returncode)
