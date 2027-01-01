@@ -939,31 +939,29 @@ main{{width:min(400px,92vw);box-sizing:border-box;background:#141821;border:1px 
 small{{color:#60a5fa}}h1{{font-size:19px;margin:.5em 0}}p{{color:#aebacd}}div{{background:#0e1118;border-radius:10px;padding:12px;margin-bottom:16px}}
 bdi{{color:#fff}}aside{{color:#fca5a5;margin-bottom:8px}}input,button{{padding:12px;border:0;border-radius:10px;font:inherit}}
 input{{display:block;box-sizing:border-box;width:100%;background:#0b0d12;border:1px solid #323c4e;margin:6px 0 16px;font-size:16px}}input[type=hidden]{{display:none}}
-footer{{display:flex;gap:10px}}button{{flex:1;cursor:pointer;background:#232936;color:#fff}}button:last-child{{background:#2563eb}}
+footer{{display:flex;flex-direction:row-reverse;gap:10px}}button{{flex:1;cursor:pointer;background:#232936;color:#fff}}button:first-child{{background:#2563eb}}
 </style></head><body><main>
 <small>PC-MCP 远端控制授权</small><h1>允许访问「{instance}」</h1>
 <p>输入 PC-MCP 面板中的连接密码即授权客户端使用全机工具。请核对回调地址，仅允许你信任的客户端连接。</p>
 <div>请求客户端：<bdi>{client}</bdi><br>回调目标：<bdi>{target}</bdi></div><aside role="alert">{message}</aside>
 <form method="post" action="authorize">{inputs}
 <label for="access_key">连接密码</label><input id="access_key" type="password" name="access_key" autocomplete="current-password" autofocus>
-<footer><button type="submit" name="decision" value="deny" formnovalidate>拒绝</button>
-<button type="submit" name="decision" value="approve">允许连接</button></footer></form></main></body></html>"#
+<footer><button type="submit" name="decision" value="approve">允许连接</button>
+<button type="submit" name="decision" value="deny" formnovalidate>拒绝</button></footer></form></main></body></html>"#
     );
     let mut res = response(status, "text/html; charset=utf-8", page);
     res.headers_mut()
         .insert("x-frame-options", header::HeaderValue::from_static("DENY"));
-    // Some browsers apply form-action to the post-approval redirect as well.
-    let destination = match redirect.scheme() {
-        "http" | "https" => redirect.origin().ascii_serialization(),
-        scheme => format!("{scheme}:"),
-    };
-    let policy = format!(
-        "default-src 'none'; base-uri 'none'; style-src 'unsafe-inline'; form-action 'self' {destination}; frame-ancestors 'none'"
+    // Omit form-action: Chromium applies it to every hop in a post-submit
+    // redirect chain, breaking multi-hop OAuth callbacks (e.g. Google Gemini).
+    // Scripts are disabled by default-src 'none' and redirects are validated
+    // server-side against the registered client on POST.
+    res.headers_mut().insert(
+        "content-security-policy",
+        header::HeaderValue::from_static(
+            "default-src 'none'; base-uri 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+        ),
     );
-    let Ok(policy) = header::HeaderValue::from_str(&policy) else {
-        return error(400, "invalid_redirect_uri");
-    };
-    res.headers_mut().insert("content-security-policy", policy);
     res
 }
 
@@ -1023,7 +1021,11 @@ mod tests {
 
     async fn csrf(res: Response) -> String {
         assert_eq!(res.headers()["x-frame-options"], "DENY");
+        let csp = res.headers()["content-security-policy"].to_str().unwrap();
+        assert!(csp.contains("default-src 'none'") && csp.contains("frame-ancestors 'none'"));
+        assert!(!csp.contains("form-action"));
         let page = text(res).await;
+        assert!(page.find("value=\"approve\"").unwrap() < page.find("value=\"deny\"").unwrap());
         assert!(!page.contains("<test>"));
         assert!(!page.contains("WRONG"));
         let marker = "name=\"csrf\" value=\"";

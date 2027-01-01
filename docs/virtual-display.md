@@ -1,10 +1,10 @@
-# Windows 虚拟显示器 · 0.2.5
+# Windows 虚拟显示器 · 0.2.6
 
 可选实验功能，面向 Windows 10 2004（Build 19041）及更新的 x64 系统。普通截图、桌面操作和 Linux 服务不需要安装虚拟显示驱动。已做签名、状态机与回退隔离测试，尚未完成真实无屏机的安装、重启及动态出图验收。
 
 ## 安装、按需开启和关闭
 
-在托盘「设置 → 安装虚拟显示器」中阅读提示、确认并完成 Windows 安装授权。程序包含 [Amyuni Technologies](https://www.amyuni.com/) 的 [USBMMIDD v2](https://www.amyuni.com/downloads/usbmmidd_v2.zip) 原始签名驱动和许可文本，不使用随包的第三方安装器。免费版许可说明可能弹出不受厂商控制的广告页面；可运行 `PC-MCP-0.2.5-x64.exe --display-helper --license` 查看原文。
+在托盘「设置 → 安装虚拟显示器」中阅读提示、确认并完成 Windows 安装授权。程序包含 [Amyuni Technologies](https://www.amyuni.com/) 的 [USBMMIDD v2](https://www.amyuni.com/downloads/usbmmidd_v2.zip) 原始签名驱动和许可文本，不使用随包的第三方安装器。免费版许可说明可能弹出不受厂商控制的广告页面；可运行 `PC-MCP-0.2.6-x64.exe --display-helper --license` 查看原文。
 
 安装助手仅暂存或复用匹配的驱动包、注册并启动专属虚拟显示适配器，**默认不开启虚拟监视器**（待命状态 `standby`，默认分辨率 1920 × 1080，实际分辨率由 Windows 决定）。不会自动重启、接管其他软件的设备或变更登录设置；重启电脑或仅启动 PC-MCP 也不会自动开启虚拟屏。遇到旧版设备时只提供只读识别和显式卸载，不自动迁移。
 
